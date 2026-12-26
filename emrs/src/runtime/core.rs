@@ -136,6 +136,7 @@ impl Core {
     pub(crate) fn fetch(&self, max: usize) -> Vec<Delivery> {
         self.wake_pending.store(false, Ordering::SeqCst);
         let mut taken = Vec::new();
+        let mut discarded = Vec::new();
         let mut out = self.out.lock().unwrap();
         while taken.len() < max {
             let Some(delivery) = out.pop_front() else { break };
@@ -144,6 +145,7 @@ impl Core {
                     if let Some(stream) = stream {
                         stream.release();
                     }
+                    discarded.push(delivery);
                     continue;
                 }
             }
@@ -151,6 +153,7 @@ impl Core {
         }
         let more = !out.is_empty();
         drop(out);
+        self.dispose(discarded);
         if more {
             self.wake();
         }
@@ -234,5 +237,66 @@ impl Core {
             instances = self.instances_changed.wait_timeout(instances, deadline - now).unwrap().0;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// Queue one item whose `Drop` runs `on_drop`, for a cancelled call.
+    fn push_cancelled(core: &Core, on_drop: impl FnMut() + Send + 'static) {
+        struct OnDrop<F: FnMut()>(F);
+        impl<F: FnMut()> serde::Serialize for OnDrop<F> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_unit()
+            }
+        }
+        impl<F: FnMut()> Drop for OnDrop<F> {
+            fn drop(&mut self) {
+                (self.0)()
+            }
+        }
+        core.push(Delivery::Item {
+            instance: 1,
+            call: 1,
+            payload: Box::new(OnDrop(on_drop)),
+            stream: None,
+            discard: Arc::new(AtomicBool::new(true)),
+            token: CancelToken::new(),
+        });
+    }
+
+    fn logs(deliveries: &[Delivery]) -> Vec<&str> {
+        let mut messages = Vec::new();
+        for delivery in deliveries {
+            if let Delivery::Log { message, .. } = delivery {
+                messages.push(message.as_str());
+            }
+        }
+        messages
+    }
+
+    #[test]
+    fn a_discarded_item_may_log_while_it_is_dropped() {
+        let core = Core::new("test", || {});
+        let logger = core.clone();
+        push_cancelled(&core, move || logger.log(Level::Info, "dropped"));
+        let (done, finished) = mpsc::channel();
+        let taker = core.clone();
+        std::thread::spawn(move || done.send(taker.take(10).len()));
+        assert_eq!(finished.recv_timeout(Duration::from_secs(5)), Ok(0), "take must not deadlock");
+        assert_eq!(logs(&core.take(10)), ["dropped"]);
+    }
+
+    #[test]
+    fn a_discarded_item_that_panics_when_dropped_leaves_the_queue_usable() {
+        let core = Core::new("test", || {});
+        push_cancelled(&core, || panic!("drop exploded"));
+        push_cancelled(&core, || panic!("drop exploded"));
+        core.log(Level::Info, "next");
+        assert_eq!(logs(&core.take(10)), ["next"]);
+        assert_eq!(logs(&core.take(10)), ["panic while dropping 2 delivered value(s)"]);
     }
 }
