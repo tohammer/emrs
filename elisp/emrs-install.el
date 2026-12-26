@@ -42,6 +42,7 @@
 (defvar url-http-response-status)
 (defvar url-http-end-of-headers)
 (defvar url-http-attempt-keepalives)
+(defvar nsm-noninteractive)
 (declare-function emrs-load-module "emrs" (module &optional file))
 (declare-function emrs-module-info "emrs" (module))
 (declare-function emrs--module-file "emrs" (module))
@@ -210,8 +211,14 @@ On Windows, file:///C:/dir/file names C:/dir/file."
 Wait until the callback runs; stop when no data arrives for
 `emrs-install-timeout' seconds.  Kill the buffers of the transfer.
 Signal `emrs-install--fetch-failed' on failure.  Connections are not
-kept alive, so nothing stays open after the transfer."
+kept alive, so nothing stays open after the transfer.  Where nobody can
+answer, url.el neither asks for a name and a password nor about a bad
+certificate, which it then refuses."
   (let* ((url-http-attempt-keepalives nil)
+         (no-prompt (and (emrs-install--no-prompt-reason) t))
+         (url-request-noninteractive (or no-prompt url-request-noninteractive))
+         (nsm-noninteractive (or no-prompt
+                                 (bound-and-true-p nsm-noninteractive)))
          (done nil)
          (status nil)
          (data-buffer nil)

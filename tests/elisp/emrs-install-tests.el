@@ -11,6 +11,10 @@
 (require 'ert)
 (require 'cl-lib)
 (require 'emrs-install)
+(require 'auth-source)
+
+(defvar nsm-noninteractive)
+(defvar url-http-real-basic-auth-storage)
 
 (defconst emrs-install-test--module-file
   (locate-file "emrs-test-module" load-path (list module-file-suffix))
@@ -61,6 +65,16 @@ BINDINGS is (DIR ROOT) naming the variables for both."
      (unwind-protect (progn ,@body)
        (delete-directory ,(car bindings) t)
        (delete-directory ,(cadr bindings) t))))
+
+;; A daemon starting up has only the initial terminal: `y-or-n-p' reads
+;; from its stdin there and hangs it.
+(defmacro emrs-install-test--with-terminal (name &rest body)
+  "Run BODY as in a daemon whose selected terminal is NAME."
+  (declare (indent 1))
+  `(let ((noninteractive nil))
+     (cl-letf (((symbol-function 'daemonp) (lambda () t))
+               ((symbol-function 'terminal-name) (lambda (&rest _) ,name)))
+       ,@body)))
 
 ;;;; Platform
 
@@ -370,6 +384,46 @@ BINDINGS is (URL) naming the variable for the base URL of the server."
         (should (string-match-p "404" (nth 2 err))))
       (should-not (emrs-install-test--http-leftovers processes buffers)))))
 
+(defun emrs-install-test--fetch-401 ()
+  "Fetch from a server that answers 401.
+Return (ERROR ASKED NSM), the error data, how often the user was asked for
+a name or a password, and `nsm-noninteractive' while the request ran."
+  (let ((asked 0) (nsm nil)
+        (auth-sources nil)
+        (url-http-real-basic-auth-storage nil))
+    (emrs-install-test--with-server (url)
+        (lambda (proc)
+          (setq nsm (with-temp-buffer (bound-and-true-p nsm-noninteractive)))
+          (emrs-install-test--send
+           proc (concat "HTTP/1.1 401 Unauthorized\r\n"
+                        "WWW-Authenticate: Basic realm=\"r\"\r\n"
+                        "Content-Length: 0\r\nConnection: close\r\n\r\n")))
+      (cl-letf (((symbol-function 'read-string)
+                 (lambda (&rest _) (cl-incf asked) "user"))
+                ((symbol-function 'read-passwd)
+                 (lambda (&rest _) (cl-incf asked) "password")))
+        (let* ((emrs-install-timeout 10)
+               (err (should-error (emrs-install--fetch (concat url "f"))
+                                  :type 'emrs-install--fetch-failed)))
+          (list err asked nsm))))))
+
+(ert-deftest emrs-install-test-http-401-does-not-ask-without-user ()
+  ;; Batch mode, and a daemon without a client: nobody can answer.
+  (pcase-let ((`(,err ,asked ,nsm) (emrs-install-test--fetch-401)))
+    (should (string-match-p "401" (nth 2 err)))
+    (should (equal asked 0))
+    (should nsm))
+  (emrs-install-test--with-terminal "initial_terminal"
+    (pcase-let ((`(,err ,asked ,nsm) (emrs-install-test--fetch-401)))
+      (should (string-match-p "401" (nth 2 err)))
+      (should (equal asked 0))
+      (should nsm)))
+  ;; A client's frame can answer.
+  (emrs-install-test--with-terminal "/dev/pts/1"
+    (pcase-let ((`(,_err ,asked ,nsm) (emrs-install-test--fetch-401)))
+      (should (equal asked 2))
+      (should-not nsm))))
+
 (ert-deftest emrs-install-test-other-scheme-fails ()
   ;; A scheme that url.el handles but that has no HTTP status.
   (let ((err (should-error (emrs-install--fetch "data:text/plain,hello")
@@ -662,16 +716,6 @@ BINDINGS is (FILE) naming the variable for the installed file."
         (delete-file (expand-file-name "built-from" (file-name-directory file)))
         (should (equal (emrs-install--present 'm "1.0.0" file) file))
         (should (equal (list asked built) '(2 (m))))))))
-
-;; A daemon starting up has only the initial terminal: `y-or-n-p' reads
-;; from its stdin there and hangs it.
-(defmacro emrs-install-test--with-terminal (name &rest body)
-  "Run BODY as in a daemon whose selected terminal is NAME."
-  (declare (indent 1))
-  `(let ((noninteractive nil))
-     (cl-letf (((symbol-function 'daemonp) (lambda () t))
-               ((symbol-function 'terminal-name) (lambda (&rest _) ,name)))
-       ,@body)))
 
 (ert-deftest emrs-install-test-daemon-without-client-does-not-ask ()
   (emrs-install-test--with-built (file)

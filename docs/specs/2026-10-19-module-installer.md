@@ -145,7 +145,9 @@ for this Emacs, or nil:
      transfer that receives no data for `emrs-install-timeout` seconds
      (default 60) is stopped and its connection closed. A response other
      than 200 for `http` and `https`, or a missing file for `file`, is a
-     failure.
+     failure. In batch mode, and in a daemon without a client's frame,
+     `url.el` runs noninteractively: it does not ask for a user name or a
+     password, and a certificate it would ask about is refused.
    - `SHA256SUMS` lines have the form `<64 hex digits>`, two spaces or a
      space and `*`, file name. The file's `secure-hash` `sha256` must equal
      its line.
@@ -244,6 +246,7 @@ options. The release section changes `1.3.0-dev` to
 | Unknown platform | No download; build or final `user-error` with `system-configuration` |
 | User declines the download | Go on to the build step |
 | Network error, timeout, HTTP status other than 200 | Message with the URL of the file that failed and the reason; go on to the build step |
+| The server asks for a login, or its certificate is not trusted, where nobody can answer (batch mode, daemon without a client's frame) | No question; like a network error |
 | Checksum line missing for the file | Like a failed download |
 | Checksum mismatch | `user-error` with file and both checksums; nothing installed; no build offered |
 | Install directory not writable, rename fails | `user-error` with path and system error; temporary file removed. On Windows the message adds that a loaded module cannot be replaced before a restart |
