@@ -770,26 +770,113 @@ As for a real module function, the quit acts right there if it can."
            when (eq (aref delivery 0) 'items)
            sum (length (aref delivery 3))))
 
-(defun emrs-test--pending-after (wait)
-  "Return the most items pending after a callback called WAIT during a stream.
-The stream has capacity 8 and a fast producer."
+(defun emrs-test--pending-after (wait &rest capacities)
+  "Return the most items pending after a callback called WAIT during streams.
+WAIT gets the instance that sends the streams, one for each of CAPACITIES.
+Their producers are fast and do not occupy the instance.  Check that all
+items arrive in order in the end."
   (emrs-test--with-instance (inst "probe" :ok)
-    (let* ((pending nil) (items nil) call)
-      (setq call (emrs-call-stream inst '(:count :n 100000000 :capacity 8)
-                                   :on-batch (lambda (batch)
-                                               (unless pending
-                                                 (funcall wait)
-                                                 (setq pending (emrs-test--pending-items inst)))
-                                               (setq items (nconc batch items)))))
-      (should (emrs-test--wait (lambda () (and pending (> (length items) (+ pending 100)))) 20))
-      (emrs-cancel call)
-      (should (equal (sort items #'<) (number-sequence 0 (1- (length items)))))
+    (let ((pending nil) (waiting nil) (streams nil))
+      (dolist (capacity capacities)
+        (let ((stream (list nil nil)))
+          (push stream streams)
+          (setcar stream
+                  (emrs-call-stream inst `(:count :n 100000000 :capacity ,capacity)
+                                    :on-batch
+                                    (lambda (batch)
+                                      (unless waiting
+                                        (setq waiting t)
+                                        (funcall wait inst)
+                                        (setq pending (emrs-test--pending-items inst)))
+                                      (push batch (cdr stream)))))))
+      (should (emrs-test--wait (lambda () (and pending (= 0 (emrs-test--pending-items inst)))) 20))
+      (dolist (stream streams)
+        (emrs-cancel (car stream))
+        (let ((items (apply #'append (reverse (cdr stream)))))
+          (should items)
+          (should (equal items (number-sequence 0 (1- (length items)))))))
       pending)))
 
 (ert-deftest emrs-test-backpressure-holds-while-a-callback-waits ()
-  (should (< (emrs-test--pending-after (lambda () (emrs-test--wait #'ignore 0.5))) 100))
+  (should (< (emrs-test--pending-after (lambda (_inst) (emrs-test--wait #'ignore 0.5)) 8) 100))
   (emrs-test--with-instance (slow "probe" :ok)
-    (should (< (emrs-test--pending-after (lambda () (emrs-call-sync slow '(:slow 500) 5))) 2000))))
+    (should (< (emrs-test--pending-after (lambda (_inst) (emrs-call-sync slow '(:slow 500) 5)) 8)
+               2000))))
+
+(ert-deftest emrs-test-backpressure-holds-with-many-items-in-flight ()
+  ;; Every fetch is full here: more than `emrs-drain-max' items are queued.
+  (emrs-test--with-instance (slow "probe" :ok)
+    (dolist (capacities '((1024) (300 300)))
+      (should (< (apply #'emrs-test--pending-after
+                        (lambda (_inst) (emrs-call-sync slow '(:slow 1000) 20))
+                        capacities)
+                 100000)))))
+
+(ert-deftest emrs-test-short-waits-beside-a-stream-miss-no-wake-up ()
+  ;; The module sends no second wake-up before a drain.  A wait that sleeps
+  ;; after it has read one without draining does so for 0.1 s.
+  (emrs-test--with-instance (slow "probe" :ok)
+    (let ((late 0))
+      (emrs-test--pending-after
+       (lambda (_inst)
+         (dotimes (_ 500)
+           (let ((start (float-time)))
+             (emrs-call-sync slow '(:slow 1) 5)
+             (when (> (- (float-time) start) 0.09) (cl-incf late)))))
+       64)
+      (should (< late 5)))))
+
+(ert-deftest emrs-test-backpressure-holds-in-the-instance-waited-for ()
+  ;; The instance has answered a later request than the stream's, so its
+  ;; handler does not send the stream and the answer is not behind it.
+  (should (< (emrs-test--pending-after (lambda (inst)
+                                         (emrs-call-sync inst '(:echo "x") 5)
+                                         (emrs-call-sync inst '(:slow 1000) 20))
+                                       64)
+             10000)))
+
+(ert-deftest emrs-test-timeout-beside-a-fast-stream-in-a-callback ()
+  (emrs-test--with-instance (slow "probe" :ok)
+    (let ((kind nil) (elapsed nil))
+      (emrs-test--pending-after
+       (lambda (_inst)
+         (let ((start (float-time)))
+           (setq kind (car (emrs-test--error (lambda () (emrs-call-sync slow '(:slow 2000) 0.5))))
+                 elapsed (- (float-time) start))))
+       1024)
+      (should (eq kind 'timeout))
+      (should (<= 0.5 elapsed 1.0)))))
+
+;; The wait fetches with pauses, and 4,096 items are queued before the answer.
+(ert-deftest emrs-test-answer-just-before-the-timeout-in-a-callback ()
+  (emrs-test--with-instance (slow "probe" :ok)
+    (let ((reply nil))
+      (emrs-test--pending-after
+       (lambda (_inst)
+         (setq reply (condition-case err
+                         (emrs-call-sync slow '(:slow 2000) 2.2)
+                       (emrs-error (cdr err)))))
+       4096)
+      (should (equal reply 2000)))))
+
+(ert-deftest emrs-test-call-sync-behind-a-stream-of-the-handler ()
+  ;; The answer comes only when the handler has sent the whole stream.
+  (emrs-test--with-instance (inst "probe" :ok)
+    (let ((reply nil) (batches nil) (ends nil))
+      (emrs-call-stream inst '(:count-in-handler :n 20000 :capacity 64)
+                        :on-batch (lambda (batch)
+                                    (unless reply
+                                      (setq reply (or (emrs-test--error
+                                                       (lambda ()
+                                                         (setq reply (emrs-call-sync inst '(:echo "hi") 5))
+                                                         nil))
+                                                      reply)))
+                                    (push batch batches))
+                        :on-end (lambda (status err) (push (list status err) ends)))
+      (should (emrs-test--wait (lambda () ends) 30))
+      (should (equal reply "hi"))
+      (should (equal ends '((done nil))))
+      (should (equal (apply #'append (reverse batches)) (number-sequence 0 19999))))))
 
 (ert-deftest emrs-test-call-sync-in-a-callback-notices-the-answer-at-once ()
   (emrs-test--with-instance (inst "probe" :ok)
