@@ -35,11 +35,17 @@ impl From<Exit> for SerError {
     }
 }
 
+/// Maximum nesting depth of an encoded value. Serialization recurses on the
+/// stack of the Emacs thread, whose overflow would end Emacs. The limit is far
+/// above the one for decoding because it only protects the stack: a service
+/// may answer with a deep tree.
+const MAX_DEPTH: usize = 1024;
+
 type Result<T> = std::result::Result<T, SerError>;
 
 /// Convert `value` to a Lisp value. Must run on the Emacs thread.
 pub(crate) fn to_lisp<T: Serialize + ?Sized>(env: &Env, value: &T) -> Result<Value> {
-    value.serialize(Ser { env })
+    value.serialize(Ser { env, depth: 0 })
 }
 
 fn keyword(env: &Env, name: &str) -> Result<Value> {
@@ -49,45 +55,57 @@ fn keyword(env: &Env, name: &str) -> Result<Value> {
 #[derive(Clone, Copy)]
 struct Ser<'e> {
     env: &'e Env,
+    depth: usize,
+}
+
+impl Ser<'_> {
+    /// The serializer for a value inside this one. Wrappers that leave no
+    /// trace in Lisp (`Some`, newtypes) count too, since they use the stack.
+    fn nested(self) -> Result<Self> {
+        if self.depth >= MAX_DEPTH {
+            return Err(SerError::Msg(format!("value is nested deeper than {MAX_DEPTH} levels")));
+        }
+        Ok(Ser { depth: self.depth + 1, ..self })
+    }
 }
 
 /// Collects elements and ends as a Lisp list. Used for sequences, tuples,
 /// structs (keyword/value pairs) and all non-unit enum variants (keyword
 /// first).
 struct ListSer<'e> {
-    env: &'e Env,
+    ser: Ser<'e>,
     items: Vec<Value>,
 }
 
 impl<'e> ListSer<'e> {
-    fn new(env: &'e Env, capacity: usize) -> Self {
-        ListSer { env, items: Vec::with_capacity(capacity) }
+    fn new(ser: Ser<'e>, capacity: usize) -> Self {
+        ListSer { ser, items: Vec::with_capacity(capacity) }
     }
 
-    fn variant(env: &'e Env, variant: &str, capacity: usize) -> Result<Self> {
-        let mut list = ListSer::new(env, capacity + 1);
-        list.items.push(keyword(env, variant)?);
+    fn variant(ser: Ser<'e>, variant: &str, capacity: usize) -> Result<Self> {
+        let mut list = ListSer::new(ser, capacity + 1);
+        list.items.push(keyword(ser.env, variant)?);
         Ok(list)
     }
 
     fn push<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
-        self.items.push(to_lisp(self.env, value)?);
+        self.items.push(value.serialize(self.ser.nested()?)?);
         Ok(())
     }
 
     fn field<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<()> {
-        self.items.push(keyword(self.env, key)?);
+        self.items.push(keyword(self.ser.env, key)?);
         self.push(value)
     }
 
     fn finish(self) -> Result<Value> {
-        Ok(self.env.list(&self.items)?)
+        Ok(self.ser.env.list(&self.items)?)
     }
 }
 
 /// Collects `(KEY . VALUE)` pairs and ends as an alist.
 struct MapSer<'e> {
-    env: &'e Env,
+    ser: Ser<'e>,
     pairs: Vec<Value>,
     key: Option<Value>,
 }
@@ -172,7 +190,7 @@ impl<'e> ser::Serializer for Ser<'e> {
     }
 
     fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<Value> {
-        value.serialize(self)
+        value.serialize(self.nested()?)
     }
 
     fn serialize_unit(self) -> Result<Value> {
@@ -184,11 +202,11 @@ impl<'e> ser::Serializer for Ser<'e> {
     }
 
     fn serialize_unit_variant(self, _name: &'static str, _index: u32, variant: &'static str) -> Result<Value> {
-        ListSer::variant(self.env, variant, 0)?.finish()
+        ListSer::variant(self, variant, 0)?.finish()
     }
 
     fn serialize_newtype_struct<T: Serialize + ?Sized>(self, _name: &'static str, value: &T) -> Result<Value> {
-        value.serialize(self)
+        value.serialize(self.nested()?)
     }
 
     fn serialize_newtype_variant<T: Serialize + ?Sized>(
@@ -198,21 +216,21 @@ impl<'e> ser::Serializer for Ser<'e> {
         variant: &'static str,
         value: &T,
     ) -> Result<Value> {
-        let mut list = ListSer::variant(self.env, variant, 1)?;
+        let mut list = ListSer::variant(self, variant, 1)?;
         list.push(value)?;
         list.finish()
     }
 
     fn serialize_seq(self, len: Option<usize>) -> Result<ListSer<'e>> {
-        Ok(ListSer::new(self.env, len.unwrap_or(0)))
+        Ok(ListSer::new(self, len.unwrap_or(0)))
     }
 
     fn serialize_tuple(self, len: usize) -> Result<ListSer<'e>> {
-        Ok(ListSer::new(self.env, len))
+        Ok(ListSer::new(self, len))
     }
 
     fn serialize_tuple_struct(self, _name: &'static str, len: usize) -> Result<ListSer<'e>> {
-        Ok(ListSer::new(self.env, len))
+        Ok(ListSer::new(self, len))
     }
 
     fn serialize_tuple_variant(
@@ -222,15 +240,15 @@ impl<'e> ser::Serializer for Ser<'e> {
         variant: &'static str,
         len: usize,
     ) -> Result<ListSer<'e>> {
-        ListSer::variant(self.env, variant, len)
+        ListSer::variant(self, variant, len)
     }
 
     fn serialize_map(self, len: Option<usize>) -> Result<MapSer<'e>> {
-        Ok(MapSer { env: self.env, pairs: Vec::with_capacity(len.unwrap_or(0)), key: None })
+        Ok(MapSer { ser: self, pairs: Vec::with_capacity(len.unwrap_or(0)), key: None })
     }
 
     fn serialize_struct(self, _name: &'static str, len: usize) -> Result<ListSer<'e>> {
-        Ok(ListSer::new(self.env, len * 2))
+        Ok(ListSer::new(self, len * 2))
     }
 
     fn serialize_struct_variant(
@@ -240,7 +258,7 @@ impl<'e> ser::Serializer for Ser<'e> {
         variant: &'static str,
         len: usize,
     ) -> Result<ListSer<'e>> {
-        ListSer::variant(self.env, variant, len * 2)
+        ListSer::variant(self, variant, len * 2)
     }
 }
 
@@ -327,19 +345,19 @@ impl ser::SerializeMap for MapSer<'_> {
     type Error = SerError;
 
     fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<()> {
-        self.key = Some(to_lisp(self.env, key)?);
+        self.key = Some(key.serialize(self.ser.nested()?)?);
         Ok(())
     }
 
     fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
         let key = self.key.take().expect("serialize_value called before serialize_key");
-        let value = to_lisp(self.env, value)?;
-        self.pairs.push(self.env.cons(key, value)?);
+        let value = value.serialize(self.ser.nested()?)?;
+        self.pairs.push(self.ser.env.cons(key, value)?);
         Ok(())
     }
 
     fn end(self) -> Result<Value> {
-        Ok(self.env.list(&self.pairs)?)
+        Ok(self.ser.env.list(&self.pairs)?)
     }
 }
 
@@ -454,6 +472,56 @@ mod tests {
         assert_eq!(ser(&Event::SearchStarted { id: 7, case_fold: true }), "(:search-started :id 7 :case-fold t)");
         let m = Match { path: "/a".into(), line_number: 1, preview: Some("p".into()) };
         assert_eq!(ser(&Event::Found(m)), "(:found (:path \"/a\" :line-number 1 :preview \"p\"))");
+    }
+
+    #[test]
+    fn non_ascii_names_are_keywords_that_lisp_can_match() {
+        #[derive(Serialize)]
+        enum Message {
+            Maß { größe_mm: u32 },
+        }
+        assert_eq!(ser(&Message::Maß { größe_mm: 3 }), "(:maß :größe-mm 3)");
+    }
+
+    /// Serializes as `levels` nested lists.
+    struct Lists(usize);
+
+    impl Serialize for Lists {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            if self.0 == 0 { s.collect_seq(std::iter::empty::<Lists>()) } else { s.collect_seq([Lists(self.0 - 1)]) }
+        }
+    }
+
+    /// Serializes as nil inside that many `Some`, newtypes, maps and variants
+    /// in turn.
+    struct Mixed(usize);
+
+    impl Serialize for Mixed {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            let inner = Mixed(self.0.saturating_sub(1));
+            match (self.0, self.0 % 4) {
+                (0, _) => s.serialize_unit(),
+                (_, 0) => s.serialize_some(&inner),
+                (_, 1) => s.serialize_newtype_struct("Mixed", &inner),
+                (_, 2) => s.collect_map([(1, inner)]),
+                _ => s.serialize_newtype_variant("Mixed", 0, "Inner", &inner),
+            }
+        }
+    }
+
+    fn ser_error<T: Serialize>(value: &T) -> Option<String> {
+        let mut fake = Fake::new();
+        to_lisp(&fake.env(), value).err().map(|e| e.to_string())
+    }
+
+    #[test]
+    fn nesting_is_limited() {
+        let message = Some("value is nested deeper than 1024 levels".to_string());
+        assert_eq!(ser_error(&Lists(1024)), None);
+        assert_eq!(ser_error(&Lists(1025)), message);
+        assert_eq!(ser_error(&Lists(1_000_000)), message);
+        assert_eq!(ser_error(&Mixed(1024)), None);
+        assert_eq!(ser_error(&Mixed(1_000_000)), message);
     }
 
     #[test]

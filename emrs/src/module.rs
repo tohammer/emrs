@@ -7,12 +7,13 @@ use crate::crt;
 use crate::error::{Error, ErrorKind, Fail};
 use crate::ffi::env::{Env, Exit, Value};
 use crate::ffi::sys;
-use crate::payload::Payload;
+use crate::payload::{Payload, drop_contained};
+use crate::runtime::cancel::CancelToken;
 use crate::runtime::core::{Core, Delivery, StreamEnd};
 use crate::runtime::instance::{Actor, AnyActor, Mode, Service};
 use std::os::raw::{c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -32,7 +33,7 @@ pub fn entry<S: Service>() -> ServiceEntry {
 
 fn start_service<S: Service>(core: &Arc<Core>, env: &Env, args: Value) -> Result<u64, Fail> {
     let args: S::Args = from_lisp(env, args)?;
-    Ok(Actor::<S>::spawn(core, args).shared().id)
+    Ok(Actor::<S>::spawn(core, args)?.shared().id)
 }
 
 struct Module {
@@ -68,13 +69,23 @@ fn replace_fd(fd: &Mutex<c_int>, new: c_int) {
     }
 }
 
-/// Convert a payload, turning a panic in a user `Serialize` impl into an
-/// encode error so that it cannot take the rest of a drain with it.
+/// Convert a payload. A panic in a user `Serialize` impl and a Lisp error
+/// become an error of this value only, so that they cannot take the rest of a
+/// drain with them. `SerError::Exit` means that a quit or a throw is pending.
 fn encode(env: &Env, payload: &dyn Payload) -> Result<Value, SerError> {
-    match catch_unwind(AssertUnwindSafe(|| payload.to_lisp(env))) {
-        Ok(result) => result,
-        Err(_) => Err(SerError::Msg("panic while encoding the value".to_string())),
+    let result = catch_unwind(AssertUnwindSafe(|| payload.to_lisp(env)));
+    // Look at the environment, not at `result`: a `Serialize` impl can hide
+    // the exit it was told about.
+    if env.exit_pending() {
+        return Err(match env.clear_error() {
+            Some(symbol) => SerError::Msg(format!("Lisp error while encoding the value: {symbol}")),
+            None => SerError::Exit,
+        });
     }
+    result.unwrap_or_else(|panic| {
+        drop_contained(panic);
+        Err(SerError::Msg("panic while encoding the value".to_string()))
+    })
 }
 
 type Handler = fn(&Env, &Module, &[Value]) -> Result<Value, Fail>;
@@ -95,7 +106,10 @@ unsafe fn run(
     let fail = match catch_unwind(AssertUnwindSafe(|| handler(&env, module, args))) {
         Ok(Ok(value)) => return value.0,
         Ok(Err(fail)) => fail,
-        Err(_) => Fail::Error(Error::with_kind(ErrorKind::Protocol, "panic inside an emrs protocol function")),
+        Err(panic) => {
+            drop_contained(panic);
+            Fail::Error(Error::with_kind(ErrorKind::Protocol, "panic inside an emrs protocol function"))
+        }
     };
     if let Fail::Error(error) = fail {
         signal_error(&env, &error);
@@ -106,16 +120,7 @@ unsafe fn run(
 /// Leave `(signal 'emrs-error (KIND MESSAGE DATA))` pending.
 fn signal_error(env: &Env, error: &Error) {
     let build = || -> Result<(Value, Value), Exit> {
-        let data = match &error.data {
-            Some(data) => match data.to_lisp(env) {
-                Ok(value) => value,
-                Err(_) => {
-                    env.clear_exit();
-                    env.nil()?
-                }
-            },
-            None => env.nil()?,
-        };
+        let data = error_data(env, error)?;
         let payload = env.list(&[env.intern(error.kind.as_str())?, env.make_string(&error.message)?, data])?;
         Ok((env.intern("emrs-error")?, payload))
     };
@@ -124,15 +129,17 @@ fn signal_error(env: &Env, error: &Error) {
     }
 }
 
+/// The data of `error`, or nil if there is none or it cannot be encoded.
+fn error_data(env: &Env, error: &Error) -> Result<Value, Exit> {
+    match error.data.as_ref().map(|data| encode(env, data.as_ref())) {
+        Some(Ok(value)) => Ok(value),
+        Some(Err(SerError::Exit)) => Err(Exit),
+        Some(Err(SerError::Msg(_))) | None => env.nil(),
+    }
+}
+
 fn error_plist(env: &Env, error: &Error) -> Result<Value, Exit> {
-    let data = match &error.data {
-        Some(data) => match data.to_lisp(env) {
-            Ok(value) => value,
-            Err(SerError::Exit) => return Err(Exit),
-            Err(SerError::Msg(_)) => env.nil()?,
-        },
-        None => env.nil()?,
-    };
+    let data = error_data(env, error)?;
     env.list(&[
         env.intern(":kind")?,
         env.intern(error.kind.as_str())?,
@@ -192,12 +199,13 @@ fn info(env: &Env, module: &Module, _: &[Value]) -> Result<Value, Fail> {
 
 fn attach(env: &Env, module: &Module, args: &[Value]) -> Result<Value, Fail> {
     let fd = env.open_channel(args[0])?;
+    unsafe { crt::prepare(fd) };
     replace_fd(&module.fd, fd);
     Ok(env.nil()?)
 }
 
 fn start(env: &Env, module: &Module, args: &[Value]) -> Result<Value, Fail> {
-    let name = env.string(args[0])?;
+    let name: String = from_lisp(env, args[0])?;
     let Some(service) = module.services.iter().find(|s| s.name == name) else {
         let message = format!("module {} has no service named \"{name}\"", module.name);
         return Err(Fail::Error(Error::with_kind(ErrorKind::Protocol, message)));
@@ -240,15 +248,51 @@ fn stop(env: &Env, module: &Module, args: &[Value]) -> Result<Value, Fail> {
     Ok(env.nil()?)
 }
 
+/// A stream that must be cancelled because an item could not be encoded.
+struct BrokenStream<'d> {
+    instance: u64,
+    call: u64,
+    discard: &'d AtomicBool,
+    token: &'d CancelToken,
+}
+
 fn drain(env: &Env, module: &Module, args: &[Value]) -> Result<Value, Fail> {
     let max = usize::try_from(env.extract_i64(args[0])?).unwrap_or(1).max(1);
+    let deliveries = module.core.fetch(max);
+    // Nothing is consumed before the whole list exists. If a quit ends the
+    // conversion, Emacs gets none of the records, so all deliveries go back.
+    let mut broken = Vec::new();
+    match convert(env, &deliveries, &mut broken) {
+        Ok(records) => {
+            for stream in broken {
+                if let Some(actor) = module.core.get(stream.instance) {
+                    actor.shared().cancel_call(stream.call);
+                }
+                stream.discard.store(true, Ordering::SeqCst);
+                stream.token.cancel();
+            }
+            module.core.release(&deliveries);
+            module.core.dispose(deliveries);
+            Ok(records)
+        }
+        Err(Exit) => {
+            module.core.put_back(deliveries);
+            Err(Fail::Exit)
+        }
+    }
+}
+
+/// Build the list of records for `deliveries`. Has no effect outside the Lisp
+/// environment; the streams to cancel are added to `broken`.
+fn convert<'d>(env: &Env, deliveries: &'d [Delivery], broken: &mut Vec<BrokenStream<'d>>) -> Result<Value, Exit> {
     let mut records = Vec::new();
-    let mut deliveries = module.core.take(max).into_iter().peekable();
-    while let Some(delivery) = deliveries.next() {
+    let mut rest = deliveries;
+    while let Some((delivery, tail)) = rest.split_first() {
+        rest = tail;
         match delivery {
             Delivery::Event { instance, payload } => match encode(env, payload.as_ref()) {
-                Ok(value) => records.push(record(env, "event", Some(instance), None, value)?),
-                Err(SerError::Exit) => return Err(Fail::Exit),
+                Ok(value) => records.push(record(env, "event", Some(*instance), None, value)?),
+                Err(SerError::Exit) => return Err(Exit),
                 Err(SerError::Msg(message)) => {
                     let text = format!("instance {instance}: an event could not be encoded: {message}");
                     let payload = env.cons(env.intern("error")?, env.make_string(&text)?)?;
@@ -256,28 +300,28 @@ fn drain(env: &Env, module: &Module, args: &[Value]) -> Result<Value, Fail> {
                 }
             },
             Delivery::Reply { instance, call, payload } => match encode(env, payload.as_ref()) {
-                Ok(value) => records.push(record(env, "reply", Some(instance), Some(call), value)?),
-                Err(SerError::Exit) => return Err(Fail::Exit),
+                Ok(value) => records.push(record(env, "reply", Some(*instance), Some(*call), value)?),
+                Err(SerError::Exit) => return Err(Exit),
                 Err(SerError::Msg(message)) => {
                     let error = Error::with_kind(ErrorKind::Encode, message);
-                    records.push(record(env, "error", Some(instance), Some(call), error_plist(env, &error)?)?);
+                    records.push(record(env, "error", Some(*instance), Some(*call), error_plist(env, &error)?)?);
                 }
             },
             Delivery::Error { instance, call, error } => {
-                records.push(record(env, "error", Some(instance), Some(call), error_plist(env, &error)?)?);
+                records.push(record(env, "error", Some(*instance), Some(*call), error_plist(env, error)?)?);
             }
             Delivery::Item { instance, call, payload, token, discard, .. } => {
                 // Merge the run of items of this stream into one record.
                 let mut run = vec![payload];
-                while let Some(Delivery::Item { instance: i, call: c, .. }) = deliveries.peek() {
-                    if (*i, *c) != (instance, call) {
+                while let Some((Delivery::Item { instance: i, call: c, payload, .. }, tail)) = rest.split_first() {
+                    if (i, c) != (instance, call) {
                         break;
                     }
-                    if let Some(Delivery::Item { payload, .. }) = deliveries.next() {
-                        run.push(payload);
-                    }
+                    run.push(payload);
+                    rest = tail;
                 }
-                if discard.load(Ordering::SeqCst) {
+                let is_broken = broken.iter().any(|s| (s.instance, s.call) == (*instance, *call));
+                if is_broken || discard.load(Ordering::SeqCst) {
                     continue;
                 }
                 let mut values = Vec::with_capacity(run.len());
@@ -285,7 +329,7 @@ fn drain(env: &Env, module: &Module, args: &[Value]) -> Result<Value, Fail> {
                 for payload in run {
                     match encode(env, payload.as_ref()) {
                         Ok(value) => values.push(value),
-                        Err(SerError::Exit) => return Err(Fail::Exit),
+                        Err(SerError::Exit) => return Err(Exit),
                         Err(SerError::Msg(message)) => {
                             failure = Some(message);
                             break;
@@ -293,35 +337,31 @@ fn drain(env: &Env, module: &Module, args: &[Value]) -> Result<Value, Fail> {
                     }
                 }
                 if !values.is_empty() {
-                    records.push(record(env, "items", Some(instance), Some(call), env.list(&values)?)?);
+                    records.push(record(env, "items", Some(*instance), Some(*call), env.list(&values)?)?);
                 }
                 if let Some(message) = failure {
-                    if let Some(actor) = module.core.get(instance) {
-                        actor.shared().cancel_call(call);
-                    }
-                    discard.store(true, Ordering::SeqCst);
-                    token.cancel();
+                    broken.push(BrokenStream { instance: *instance, call: *call, discard, token });
                     let error = Error::with_kind(ErrorKind::Encode, message);
                     let payload = env.cons(env.intern("failed")?, error_plist(env, &error)?)?;
-                    records.push(record(env, "end", Some(instance), Some(call), payload)?);
+                    records.push(record(env, "end", Some(*instance), Some(*call), payload)?);
                 }
             }
             Delivery::End { instance, call, status, error } => {
-                let status = env.intern(if status == StreamEnd::Done { "done" } else { "failed" })?;
-                let payload = env.cons(status, optional_error(env, &error)?)?;
-                records.push(record(env, "end", Some(instance), Some(call), payload)?);
+                let status = env.intern(if *status == StreamEnd::Done { "done" } else { "failed" })?;
+                let payload = env.cons(status, optional_error(env, error)?)?;
+                records.push(record(env, "end", Some(*instance), Some(*call), payload)?);
             }
             Delivery::State { instance, state, error } => {
-                let payload = env.cons(env.intern(state.as_str())?, optional_error(env, &error)?)?;
-                records.push(record(env, "state", Some(instance), None, payload)?);
+                let payload = env.cons(env.intern(state.as_str())?, optional_error(env, error)?)?;
+                records.push(record(env, "state", Some(*instance), None, payload)?);
             }
             Delivery::Log { level, message } => {
-                let payload = env.cons(env.intern(level.as_str())?, env.make_string(&message)?)?;
+                let payload = env.cons(env.intern(level.as_str())?, env.make_string(message)?)?;
                 records.push(record(env, "log", None, None, payload)?);
             }
         }
     }
-    Ok(env.list(&records)?)
+    env.list(&records)
 }
 
 fn shutdown(env: &Env, module: &Module, args: &[Value]) -> Result<Value, Fail> {
@@ -442,4 +482,271 @@ macro_rules! module {
             }
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ffi::fake::Fake;
+    use serde::Serialize;
+    use std::sync::atomic::AtomicUsize;
+
+    /// A value that panics while it is serialized.
+    struct Explosive;
+
+    impl Serialize for Explosive {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            panic!("serializer exploded")
+        }
+    }
+
+    /// Serializes as a number and panics when it is dropped.
+    struct DropBomb(u32);
+
+    impl Serialize for DropBomb {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_u32(self.0)
+        }
+    }
+
+    impl Drop for DropBomb {
+        fn drop(&mut self) {
+            panic!("drop exploded")
+        }
+    }
+
+    fn module() -> Module {
+        let core = Core::new("test", || {});
+        Module { name: "test", version: "0", core, fd: Arc::new(Mutex::new(-1)), services: Vec::new() }
+    }
+
+    fn reply(call: u64, payload: impl Payload) -> Delivery {
+        Delivery::Reply { instance: 1, call, payload: Box::new(payload) }
+    }
+
+    fn item(call: u64, payload: impl Payload) -> Delivery {
+        Delivery::Item {
+            instance: 1,
+            call,
+            payload: Box::new(payload),
+            stream: None,
+            discard: Arc::new(AtomicBool::new(false)),
+            token: CancelToken::new(),
+        }
+    }
+
+    fn try_drain(fake: &mut Fake, module: &Module) -> Result<String, Fail> {
+        let env = fake.env();
+        let max = env.make_i64(512).unwrap();
+        let records = drain(&env, module, &[max])?;
+        Ok(fake.print(records))
+    }
+
+    fn drained(fake: &mut Fake, module: &Module) -> String {
+        try_drain(fake, module).unwrap_or_else(|_| panic!("drain failed: {:?}", fake.pending()))
+    }
+
+    #[test]
+    fn a_module_name_may_be_non_ascii() {
+        let mut fake = Fake::new();
+        let mut module = module();
+        module.name = "größe";
+        define(&fake.env(), Box::leak(Box::new(module))).unwrap();
+        let info = fake.read("größe--emrs-info");
+        assert!(fake.is_defined(info));
+    }
+
+    #[test]
+    fn a_panicking_error_payload_keeps_the_rest_of_the_drain() {
+        let module = module();
+        module.core.push(reply(1, 1u32));
+        let error = Error::with_data("bad", Explosive);
+        module.core.push(Delivery::Error { instance: 1, call: 2, error });
+        module.core.push(reply(3, 3u32));
+        let mut fake = Fake::new();
+        assert_eq!(
+            drained(&mut fake, &module),
+            "([reply 1 1 1] [error 1 2 (:kind service :message \"bad\" :data nil)] [reply 1 3 3])"
+        );
+    }
+
+    #[test]
+    fn a_payload_that_panics_when_dropped_keeps_the_rest_of_the_drain() {
+        let module = module();
+        module.core.push(reply(1, DropBomb(1)));
+        module.core.push(item(2, DropBomb(2)));
+        module.core.push(item(2, DropBomb(3)));
+        module.core.push(reply(3, 4u32));
+        let mut fake = Fake::new();
+        assert_eq!(drained(&mut fake, &module), "([reply 1 1 1] [items 1 2 (2 3)] [reply 1 3 4])");
+        assert_eq!(
+            drained(&mut fake, &module),
+            "([log nil nil (error . \"panic while dropping 3 delivered value(s)\")])"
+        );
+    }
+
+    #[test]
+    fn a_quit_puts_everything_back_in_order_and_propagates() {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = wakes.clone();
+        let mut module = module();
+        module.core = Core::new("test", move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        for call in 1..=3 {
+            module.core.push(reply(call, call));
+        }
+        let mut fake = Fake::new();
+        for calls in 1..=4 {
+            let before = wakes.load(Ordering::SeqCst);
+            fake.signal_in(calls, "quit");
+            assert!(matches!(try_drain(&mut fake, &module), Err(Fail::Exit)));
+            assert_eq!(fake.pending().as_deref(), Some("(quit . nil)"));
+            assert_eq!(wakes.load(Ordering::SeqCst), before + 1, "Emacs is told to drain again");
+            fake.env().clear_exit();
+        }
+        module.core.push(reply(4, 4u32));
+        assert_eq!(drained(&mut fake, &module), "([reply 1 1 1] [reply 1 2 2] [reply 1 3 3] [reply 1 4 4])");
+    }
+
+    #[test]
+    fn a_stream_with_a_bad_item_still_ends_after_a_quit() {
+        let module = module();
+        module.core.push(item(1, 1u32));
+        module.core.push(item(1, Explosive));
+        module.core.push(reply(2, 2u32));
+        let mut fake = Fake::new();
+        // The items, the item list, the end and its error take fewer calls
+        // than this; the quit arrives in the record of the reply.
+        fake.signal_in(6, "quit");
+        assert!(matches!(try_drain(&mut fake, &module), Err(Fail::Exit)));
+        fake.env().clear_exit();
+        assert_eq!(
+            drained(&mut fake, &module),
+            "([items 1 1 (1)] \
+             [end 1 1 (failed :kind encode :message \"panic while encoding the value\" :data nil)] \
+             [reply 1 2 2])"
+        );
+    }
+
+    #[test]
+    fn a_lisp_error_during_a_conversion_fails_only_that_value() {
+        let module = module();
+        module.core.push(reply(1, vec![1u32]));
+        module.core.push(reply(2, 2u32));
+        let mut fake = Fake::new();
+        fake.signal_in(1, "overflow-error");
+        assert_eq!(
+            drained(&mut fake, &module),
+            "([error 1 1 (:kind encode :message \"Lisp error while encoding the value: overflow-error\" :data nil)] \
+             [reply 1 2 2])"
+        );
+    }
+
+    #[test]
+    fn a_swallowed_quit_in_a_serialize_impl_still_propagates() {
+        /// Replaces every error of the serializer by its own.
+        struct Swallows;
+        impl Serialize for Swallows {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                vec![1u32].serialize(serializer).map_err(|_| serde::ser::Error::custom("mine"))
+            }
+        }
+        let module = module();
+        module.core.push(reply(1, Swallows));
+        let mut fake = Fake::new();
+        fake.signal_in(1, "quit");
+        assert!(matches!(try_drain(&mut fake, &module), Err(Fail::Exit)));
+        fake.env().clear_exit();
+        assert_eq!(drained(&mut fake, &module), "([reply 1 1 (1)])");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod wake_tests {
+    use super::*;
+    use crate::ffi::fake::Fake;
+    use std::sync::atomic::AtomicUsize;
+
+    /// The read and the write end of a new pipe.
+    fn pipe() -> (c_int, c_int) {
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        (fds[0], fds[1])
+    }
+
+    /// A module attached to the write end `fd`, as `emrs.el` does it.
+    fn attached(fd: c_int) -> Module {
+        let module = Module {
+            name: "test",
+            version: "0",
+            core: Core::new("test", || {}),
+            fd: Arc::new(Mutex::new(-1)),
+            services: Vec::new(),
+        };
+        let mut fake = Fake::new();
+        fake.set_channel(fd);
+        let env = fake.env();
+        let process = env.nil().unwrap();
+        assert!(attach(&env, &module, &[process]).is_ok());
+        module
+    }
+
+    #[test]
+    fn a_wake_up_writes_one_byte() {
+        let (read, write) = pipe();
+        let module = attached(write);
+        wake(&module.fd);
+        replace_fd(&module.fd, -1);
+        let mut buffer = [0u8; 8];
+        let count = unsafe { libc::read(read, buffer.as_mut_ptr() as *mut c_void, buffer.len()) };
+        assert_eq!((count, buffer[0]), (1, b'!'), "one byte, then the end of the pipe");
+        unsafe { libc::close(read) };
+    }
+
+    #[test]
+    fn subprocesses_do_not_inherit_the_wake_up_descriptor() {
+        let (read, write) = pipe();
+        let module = attached(write);
+        let flags = unsafe { libc::fcntl(write, libc::F_GETFD) };
+        assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+        replace_fd(&module.fd, -1);
+        unsafe { libc::close(read) };
+    }
+
+    #[test]
+    fn a_wake_up_on_a_closed_pipe_raises_no_sigpipe() {
+        static SIGNALS: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn count(_: c_int) {
+            SIGNALS.fetch_add(1, Ordering::SeqCst);
+        }
+        fn blocked_or_pending() -> (c_int, c_int) {
+            unsafe {
+                let mut blocked: libc::sigset_t = std::mem::zeroed();
+                let mut pending: libc::sigset_t = std::mem::zeroed();
+                libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut blocked);
+                libc::sigpending(&mut pending);
+                (libc::sigismember(&blocked, libc::SIGPIPE), libc::sigismember(&pending, libc::SIGPIPE))
+            }
+        }
+        let (read, write) = pipe();
+        let module = attached(write);
+        unsafe { libc::close(read) };
+        let previous = unsafe { libc::signal(libc::SIGPIPE, count as extern "C" fn(c_int) as libc::sighandler_t) };
+        wake(&module.fd);
+        let after = blocked_or_pending();
+        let signals = SIGNALS.load(Ordering::SeqCst);
+        // The handler is in place: a plain write does raise the signal.
+        let (read, plain) = pipe();
+        unsafe {
+            libc::close(read);
+            libc::write(plain, b"!".as_ptr() as *const c_void, 1);
+            libc::close(plain);
+            libc::signal(libc::SIGPIPE, previous);
+        }
+        assert_eq!(SIGNALS.load(Ordering::SeqCst), signals + 1);
+        assert_eq!(signals, 0);
+        assert_eq!(after, (0, 0), "the signal is neither left blocked nor pending");
+        replace_fd(&module.fd, -1);
+    }
 }

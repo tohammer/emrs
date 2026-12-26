@@ -43,8 +43,10 @@ pub struct Host<S: Service> {
     timeout: Duration,
     next_call: u64,
     events: VecDeque<AnyBox>,
+    /// Calls whose result was not collected yet.
     calls: HashMap<u64, CallRecord>,
     state: State,
+    /// The failure, once the instance has terminated.
     exit: Option<Option<Error>>,
     logs: Vec<String>,
 }
@@ -58,6 +60,7 @@ fn downcast<T: 'static>(value: AnyBox, what: &str) -> T {
 
 impl<S: Service> Host<S> {
     /// Start an instance. Operations wait up to five seconds by default.
+    /// Panics if the system gives no thread to run it on.
     pub fn start(args: S::Args) -> Host<S> {
         let signal = Arc::new((Mutex::new(false), Condvar::new()));
         let waker = signal.clone();
@@ -65,7 +68,7 @@ impl<S: Service> Host<S> {
             *waker.0.lock().unwrap() = true;
             waker.1.notify_all();
         });
-        let actor = Actor::<S>::spawn(&core, args);
+        let actor = Actor::<S>::spawn(&core, args).unwrap_or_else(|error| panic!("{error}"));
         Host {
             core,
             actor,
@@ -86,22 +89,36 @@ impl<S: Service> Host<S> {
         self
     }
 
+    /// The record of `call` unless it is finished, cancelled or collected:
+    /// like `emrs.el`, the host ignores what arrives after that.
+    fn open_call(&mut self, call: u64) -> Option<&mut CallRecord> {
+        self.calls.get_mut(&call).filter(|record| record.outcome.is_none())
+    }
+
+    fn finish(&mut self, call: u64, outcome: Outcome) {
+        if let Some(record) = self.open_call(call) {
+            record.outcome = Some(outcome);
+        }
+    }
+
     fn absorb(&mut self) {
         *self.signal.0.lock().unwrap() = false;
         for delivery in self.core.take(usize::MAX) {
             match delivery {
                 Delivery::Event { payload, .. } => self.events.push_back(payload.into_any()),
                 Delivery::Reply { call, payload, .. } => {
-                    self.calls.entry(call).or_default().outcome = Some(Outcome::Reply(payload.into_any()));
+                    self.finish(call, Outcome::Reply(payload.into_any()));
                 }
                 Delivery::Error { call, error, .. } => {
-                    self.calls.entry(call).or_default().outcome = Some(Outcome::Error(error));
+                    self.finish(call, Outcome::Error(error));
                 }
                 Delivery::Item { call, payload, .. } => {
-                    self.calls.entry(call).or_default().items.push(payload.into_any());
+                    if let Some(record) = self.open_call(call) {
+                        record.items.push(payload.into_any());
+                    }
                 }
                 Delivery::End { call, status, error, .. } => {
-                    self.calls.entry(call).or_default().outcome = Some(Outcome::End(status, error));
+                    self.finish(call, Outcome::End(status, error));
                 }
                 Delivery::State { state, error, .. } => {
                     self.state = state;
@@ -136,6 +153,7 @@ impl<S: Service> Host<S> {
     fn begin(&mut self, request: S::Request, mode: Mode) -> Result<u64, Error> {
         self.next_call += 1;
         self.actor.send(request, Some(self.next_call), mode)?;
+        self.calls.insert(self.next_call, CallRecord::default());
         Ok(self.next_call)
     }
 
@@ -150,6 +168,7 @@ impl<S: Service> Host<S> {
         let call = self.begin(request, Mode::Call)?;
         if !self.wait(|host| host.calls.get(&call).is_some_and(|c| c.outcome.is_some())) {
             self.cancel(call);
+            self.calls.remove(&call);
             return Err(Error::with_kind(ErrorKind::Timeout, "no reply within the host timeout"));
         }
         match self.calls.remove(&call).and_then(|c| c.outcome) {
@@ -164,9 +183,14 @@ impl<S: Service> Host<S> {
         self.begin(request, Mode::Stream)
     }
 
-    /// Cancel a call or stream, as `emrs-cancel` does.
+    /// Cancel a call or stream, as `emrs-cancel` does. The call ends at once:
+    /// `finish_stream` returns the items received before with status `Failed`
+    /// and an error of kind `Cancelled`. Does nothing if the end was already
+    /// received.
     pub fn cancel(&mut self, call: u64) {
         self.actor.shared().cancel_call(call);
+        let error = Error::with_kind(ErrorKind::Cancelled, "The call was cancelled");
+        self.finish(call, Outcome::End(StreamEnd::Failed, Some(error)));
     }
 
     /// Number of stream items received so far for `call`.
@@ -216,18 +240,22 @@ impl<S: Service> Host<S> {
     }
 
     /// Request a stop, as `emrs-stop` does, and wait for the terminal state.
+    /// Returns that state at once if the instance has already terminated.
     pub fn stop(&mut self) -> State {
         self.actor.request_stop();
         self.wait_exit().0
     }
 
     /// Wait for the instance to stop or fail; returns the terminal state and
-    /// the failure, if any. Panics if it keeps running.
+    /// the failure, if any. Panics if it keeps running. Can be called again
+    /// and returns the same then.
     pub fn wait_exit(&mut self) -> (State, Option<Error>) {
         if !self.wait(|host| host.exit.is_some()) {
             panic!("the instance did not terminate within the host timeout");
         }
-        (self.state, self.exit.take().flatten())
+        // The failure of an instance has a kind and a message but no data.
+        let error = self.exit.iter().flatten().next();
+        (self.state, error.map(|error| Error::with_kind(error.kind, error.message.clone())))
     }
 
     /// Log lines written so far, formatted as `[level] message`.

@@ -7,12 +7,16 @@
 //! descriptor ends the process with `0xC0000409`. The module therefore finds
 //! the runtime that `emacs.exe` imports and calls `_write` and `_close` of
 //! that DLL, whatever C runtime the module itself links. See ADR 0001.
+//!
+//! On Unix the descriptor also must not leak into Emacs's subprocesses, and a
+//! write to a pipe that Emacs closed must not raise `SIGPIPE`, which batch
+//! Emacs does not ignore.
 
 #[cfg(not(windows))]
-pub(crate) use libc::{close, write};
+pub(crate) use unix::{close, prepare, write};
 
 #[cfg(windows)]
-pub(crate) use windows::{close, write};
+pub(crate) use windows::{close, prepare, write};
 
 /// A C runtime that an executable imports.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
@@ -82,6 +86,71 @@ fn imported_crt(byte: impl Fn(usize) -> Option<u8>) -> Option<Crt> {
         descriptor = at(descriptor, 20)?;
     }
     found
+}
+
+#[cfg(not(windows))]
+mod unix {
+    pub(crate) use libc::close;
+    #[cfg(target_vendor = "apple")]
+    pub(crate) use libc::write;
+    use std::os::raw::c_int;
+    #[cfg(not(target_vendor = "apple"))]
+    use std::os::raw::c_void;
+
+    /// Set up a descriptor just received from `open_channel`: subprocesses of
+    /// Emacs do not inherit it, and on macOS writing to it never raises
+    /// `SIGPIPE`.
+    ///
+    /// # Safety
+    /// `fd` must be a descriptor that the caller owns.
+    pub(crate) unsafe fn prepare(fd: c_int) {
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+            // macOS may direct the signal at the process, where blocking it
+            // in the writing thread does not help.
+            #[cfg(target_vendor = "apple")]
+            libc::fcntl(fd, libc::F_SETNOSIGPIPE, 1);
+        }
+    }
+
+    /// `write` that fails with `EPIPE` without raising `SIGPIPE`. The kernel
+    /// directs that signal at the writing thread, so it is blocked there
+    /// during the call and removed if the call raised it. The disposition of
+    /// the process, which belongs to Emacs, is not touched.
+    ///
+    /// # Safety
+    /// As for `write`.
+    #[cfg(not(target_vendor = "apple"))]
+    pub(crate) unsafe fn write(fd: c_int, buf: *const c_void, len: usize) -> isize {
+        unsafe fn is_pending() -> bool {
+            unsafe {
+                let mut pending: libc::sigset_t = std::mem::zeroed();
+                libc::sigpending(&mut pending);
+                libc::sigismember(&pending, libc::SIGPIPE) == 1
+            }
+        }
+        unsafe {
+            let mut sigpipe: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut sigpipe);
+            libc::sigaddset(&mut sigpipe, libc::SIGPIPE);
+            let mut previous: libc::sigset_t = std::mem::zeroed();
+            if libc::pthread_sigmask(libc::SIG_BLOCK, &sigpipe, &mut previous) != 0 {
+                return -1;
+            }
+            // One that was pending before is not ours to remove.
+            let was_pending = is_pending();
+            let written = libc::write(fd, buf, len);
+            if written < 0 && !was_pending && is_pending() {
+                let mut signal: c_int = 0;
+                libc::sigwait(&sigpipe, &mut signal);
+            }
+            libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut());
+            written
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -158,6 +227,9 @@ mod windows {
         })
         .as_ref()
     }
+
+    /// Nothing to set up on Windows.
+    pub(crate) unsafe fn prepare(_fd: c_int) {}
 
     pub(crate) unsafe fn write(fd: c_int, buf: *const c_void, len: c_uint) -> c_int {
         match emacs_fns() {

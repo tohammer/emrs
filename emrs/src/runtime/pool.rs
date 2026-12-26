@@ -4,6 +4,7 @@
 //! submitted, a new thread starts. Idle workers exit after `idle_timeout`.
 
 use std::collections::VecDeque;
+use std::io;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -23,6 +24,9 @@ struct Inner {
     idle_timeout: Duration,
     state: Mutex<State>,
     cv: Condvar,
+    /// Behave as if every worker were busy and the system had no threads left.
+    #[cfg(test)]
+    refuse_threads: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone)]
@@ -38,26 +42,52 @@ impl Pool {
                 idle_timeout,
                 state: Mutex::new(State { queue: VecDeque::new(), idle: 0, threads: 0, next_id: 0 }),
                 cv: Condvar::new(),
+                #[cfg(test)]
+                refuse_threads: Default::default(),
             }),
         }
     }
 
-    pub(crate) fn submit(&self, job: impl FnOnce() + Send + 'static) {
+    /// Run `job` on an idle worker or a new one. If the system gives no new
+    /// thread, return its error and drop the job: waiting for a busy worker
+    /// could take forever.
+    pub(crate) fn submit(&self, job: impl FnOnce() + Send + 'static) -> io::Result<()> {
         let mut state = self.inner.state.lock().unwrap();
-        state.queue.push_back(Box::new(job));
-        if state.queue.len() > state.idle {
-            state.threads += 1;
+        // Each queued job already has one of the idle workers.
+        let start = state.queue.len() >= state.idle;
+        #[cfg(test)]
+        let start = start || self.refuses_threads();
+        if start {
+            // The new worker needs the lock, so it finds the job in the queue.
+            self.start_worker(state.next_id + 1)?;
             state.next_id += 1;
-            let name = format!("emrs-{}-{}", self.inner.name, state.next_id);
-            drop(state);
-            let inner = self.inner.clone();
-            std::thread::Builder::new()
-                .name(name)
-                .spawn(move || worker(inner))
-                .expect("failed to spawn emrs worker thread");
-        } else {
+            state.threads += 1;
+        }
+        state.queue.push_back(Box::new(job));
+        if !start {
             self.inner.cv.notify_one();
         }
+        Ok(())
+    }
+
+    fn start_worker(&self, id: usize) -> io::Result<()> {
+        #[cfg(test)]
+        if self.refuses_threads() {
+            return Err(io::Error::other("no threads left"));
+        }
+        let inner = self.inner.clone();
+        let name = format!("emrs-{}-{id}", inner.name);
+        std::thread::Builder::new().name(name).spawn(move || worker(inner)).map(drop)
+    }
+
+    #[cfg(test)]
+    fn refuses_threads(&self) -> bool {
+        self.inner.refuse_threads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refuse_threads(&self, refuse: bool) {
+        self.inner.refuse_threads.store(refuse, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Number of live worker threads.
@@ -100,7 +130,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         for i in 0..10 {
             let tx = tx.clone();
-            pool.submit(move || tx.send(i).unwrap());
+            pool.submit(move || tx.send(i).unwrap()).unwrap();
         }
         let mut got: Vec<i32> = (0..10).map(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap()).collect();
         got.sort();
@@ -116,10 +146,11 @@ mod tests {
             let b = barrier.clone();
             pool.submit(move || {
                 b.wait();
-            });
+            })
+            .unwrap();
         }
         let (tx, rx) = mpsc::channel();
-        pool.submit(move || tx.send(()).unwrap());
+        pool.submit(move || tx.send(()).unwrap()).unwrap();
         rx.recv_timeout(Duration::from_secs(5)).expect("ninth job must run while eight are blocked");
         barrier.wait();
     }
@@ -130,7 +161,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         for _ in 0..3 {
             let tx = tx.clone();
-            pool.submit(move || tx.send(()).unwrap());
+            pool.submit(move || tx.send(()).unwrap()).unwrap();
             rx.recv_timeout(Duration::from_secs(5)).unwrap();
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -143,10 +174,24 @@ mod tests {
     }
 
     #[test]
+    fn a_job_without_a_thread_is_refused_and_leaves_no_trace() {
+        let pool = Pool::new("t", Duration::from_secs(1));
+        let (tx, rx) = mpsc::channel();
+        pool.refuse_threads(true);
+        let refused = tx.clone();
+        assert!(pool.submit(move || refused.send("refused").unwrap()).is_err());
+        assert_eq!(pool.threads(), 0);
+        pool.refuse_threads(false);
+        pool.submit(move || tx.send("accepted").unwrap()).unwrap();
+        // The channel closes after the last job: nothing else was queued.
+        assert_eq!(rx.iter().collect::<Vec<_>>(), ["accepted"]);
+    }
+
+    #[test]
     fn worker_names_carry_the_pool_name() {
         let pool = Pool::new("git-rs", Duration::from_secs(1));
         let (tx, rx) = mpsc::channel();
-        pool.submit(move || tx.send(std::thread::current().name().map(String::from)).unwrap());
+        pool.submit(move || tx.send(std::thread::current().name().map(String::from)).unwrap()).unwrap();
         let name = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
         assert!(name.starts_with("emrs-git-rs-"), "{name}");
     }

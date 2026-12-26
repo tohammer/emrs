@@ -6,7 +6,7 @@ use super::instance::{AnyActor, State};
 use super::pool::Pool;
 use super::reply::StreamState;
 use crate::error::Error;
-use crate::payload::Payload;
+use crate::payload::{Payload, drop_contained};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -130,17 +130,22 @@ impl Core {
 
     /// Remove up to `max` deliveries in order. Items of cancelled calls are
     /// dropped and do not count. Re-arms the wake-up if deliveries remain.
-    pub(crate) fn take(&self, max: usize) -> Vec<Delivery> {
+    ///
+    /// The items keep their slots in the capacity of their streams. Finish
+    /// with `release` once they are used, or with `put_back` if they are not.
+    pub(crate) fn fetch(&self, max: usize) -> Vec<Delivery> {
         self.wake_pending.store(false, Ordering::SeqCst);
         let mut taken = Vec::new();
+        let mut discarded = Vec::new();
         let mut out = self.out.lock().unwrap();
         while taken.len() < max {
             let Some(delivery) = out.pop_front() else { break };
             if let Delivery::Item { stream, discard, .. } = &delivery {
-                if let Some(stream) = stream {
-                    stream.release();
-                }
                 if discard.load(Ordering::SeqCst) {
+                    if let Some(stream) = stream {
+                        stream.release();
+                    }
+                    discarded.push(delivery);
                     continue;
                 }
             }
@@ -148,10 +153,53 @@ impl Core {
         }
         let more = !out.is_empty();
         drop(out);
+        self.dispose(discarded);
         if more {
             self.wake();
         }
         taken
+    }
+
+    /// Free the slots that fetched items hold in their streams, so that the
+    /// producers can go on.
+    pub(crate) fn release(&self, deliveries: &[Delivery]) {
+        for delivery in deliveries {
+            if let Delivery::Item { stream: Some(stream), .. } = delivery {
+                stream.release();
+            }
+        }
+    }
+
+    /// Fetch and release in one step.
+    pub(crate) fn take(&self, max: usize) -> Vec<Delivery> {
+        let taken = self.fetch(max);
+        self.release(&taken);
+        taken
+    }
+
+    /// Return fetched deliveries to the front of the queue, in their order,
+    /// and announce them again.
+    pub(crate) fn put_back(&self, deliveries: Vec<Delivery>) {
+        if deliveries.is_empty() {
+            return;
+        }
+        let mut out = self.out.lock().unwrap();
+        for delivery in deliveries.into_iter().rev() {
+            out.push_front(delivery);
+        }
+        drop(out);
+        self.wake();
+    }
+
+    /// Drop deliveries. Their payloads are values of the module author: each
+    /// is dropped on its own, so that a panic in one `Drop` neither escapes
+    /// nor meets a second one, and never while a lock of the runtime is held,
+    /// because a `Drop` may use the runtime.
+    pub(crate) fn dispose(&self, deliveries: Vec<Delivery>) {
+        let panics = deliveries.into_iter().map(drop_contained).filter(|ok| !ok).count();
+        if panics > 0 {
+            self.log(Level::Error, format!("panic while dropping {panics} delivered value(s)"));
+        }
     }
 
     pub(crate) fn next_id(&self) -> u64 {
@@ -189,5 +237,66 @@ impl Core {
             instances = self.instances_changed.wait_timeout(instances, deadline - now).unwrap().0;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// Queue one item whose `Drop` runs `on_drop`, for a cancelled call.
+    fn push_cancelled(core: &Core, on_drop: impl FnMut() + Send + 'static) {
+        struct OnDrop<F: FnMut()>(F);
+        impl<F: FnMut()> serde::Serialize for OnDrop<F> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_unit()
+            }
+        }
+        impl<F: FnMut()> Drop for OnDrop<F> {
+            fn drop(&mut self) {
+                (self.0)()
+            }
+        }
+        core.push(Delivery::Item {
+            instance: 1,
+            call: 1,
+            payload: Box::new(OnDrop(on_drop)),
+            stream: None,
+            discard: Arc::new(AtomicBool::new(true)),
+            token: CancelToken::new(),
+        });
+    }
+
+    fn logs(deliveries: &[Delivery]) -> Vec<&str> {
+        let mut messages = Vec::new();
+        for delivery in deliveries {
+            if let Delivery::Log { message, .. } = delivery {
+                messages.push(message.as_str());
+            }
+        }
+        messages
+    }
+
+    #[test]
+    fn a_discarded_item_may_log_while_it_is_dropped() {
+        let core = Core::new("test", || {});
+        let logger = core.clone();
+        push_cancelled(&core, move || logger.log(Level::Info, "dropped"));
+        let (done, finished) = mpsc::channel();
+        let taker = core.clone();
+        std::thread::spawn(move || done.send(taker.take(10).len()));
+        assert_eq!(finished.recv_timeout(Duration::from_secs(5)), Ok(0), "take must not deadlock");
+        assert_eq!(logs(&core.take(10)), ["dropped"]);
+    }
+
+    #[test]
+    fn a_discarded_item_that_panics_when_dropped_leaves_the_queue_usable() {
+        let core = Core::new("test", || {});
+        push_cancelled(&core, || panic!("drop exploded"));
+        push_cancelled(&core, || panic!("drop exploded"));
+        core.log(Level::Info, "next");
+        assert_eq!(logs(&core.take(10)), ["next"]);
+        assert_eq!(logs(&core.take(10)), ["panic while dropping 2 delivered value(s)"]);
     }
 }
