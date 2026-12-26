@@ -88,9 +88,11 @@ or containing `..` (it becomes a directory name), and for an `http://` URL.
 - A module of a version lives at
   `<directory>/<module>/<version>/<module>-module<module-file-suffix>`
   (ADR 0006).
-- A locally built module has a file `built-from` next to it with two
-  lines: the absolute path of the checkout and the directory of the built
-  package (different in a workspace). A downloaded one has none. The marker
+- A locally built module has a file `built-from` next to it with three
+  lines: the absolute path of the checkout, the directory of the built
+  package (different in a workspace), and `Cargo.lock ` with the SHA-256 of
+  the checkout's `Cargo.lock` after the build. The third line is missing in
+  files written before 2026-12-26 and in a checkout without the lock. A downloaded one has none. The marker
   is written or removed only after the module file was renamed into place.
 - A locally built module gets the modification time of the moment its build
   started, so source changes during the build count as newer.
@@ -132,7 +134,11 @@ for this Emacs, or nil:
    it asks "The <module> module is older than its sources. Rebuild it now
    with cargo?". Yes starts the build (step 3); no uses the old file. The
    sources are the `*.rs` files below `src/`, `build.rs` and `Cargo.toml` of
-   the package directory, and `Cargo.lock` of the checkout.
+   the package directory, and `Cargo.lock` of the checkout. A build may
+   write `Cargo.lock` after its start, so that file counts as newer if its
+   SHA-256 differs from the one in `built-from`; its time decides only where
+   none is recorded. Another change of `Cargo.lock` while a build runs goes
+   unnoticed.
 2. **Download**, if `:url` is set, the version has no `-snapshot` suffix and
    the platform is known.
    - Consent comes from `emrs-install-download`: `ask` (default) asks

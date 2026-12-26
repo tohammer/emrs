@@ -876,6 +876,33 @@ BINDINGS is (FILE) naming the variable for the installed file."
         (should (equal (emrs-install--present 'm "1.0.0" file) file))
         (should (equal (list asked built) '(2 (m))))))))
 
+(ert-deftest emrs-install-test-lock-written-by-the-build-is-not-newer ()
+  ;; The first build in a checkout writes Cargo.lock after its start, the
+  ;; time that the installed module carries.
+  (skip-unless (executable-find emrs-install-cargo-program))
+  (emrs-install-test--with-env (dir _root)
+    (let* ((checkout (file-name-as-directory
+                      (file-truename (expand-file-name "co" dir))))
+           (lock (expand-file-name "Cargo.lock" checkout))
+           (file (emrs-install--installed-file 'm "1.0.0"))
+           (asked 0)
+           (check (lambda ()
+                    (setq asked 0)
+                    (let ((noninteractive nil))
+                      (cl-letf (((symbol-function 'y-or-n-p)
+                                 (lambda (&rest _) (cl-incf asked) nil)))
+                        (emrs-install--present 'm "1.0.0" file))
+                      asked))))
+      (emrs-install-test--make-crate checkout)
+      (should (emrs-install-build-sync 'm))
+      (should (file-exists-p lock))
+      ;; Also on file systems with coarse times.
+      (set-file-times lock (time-add nil 10))
+      (should (equal (funcall check) 0))
+      ;; Other dependencies: the lock has other contents.
+      (write-region "# changed\n" nil lock 'append)
+      (should (equal (funcall check) 1)))))
+
 (ert-deftest emrs-install-test-daemon-without-client-does-not-ask ()
   (emrs-install-test--with-built (file)
     (let ((asked 0))

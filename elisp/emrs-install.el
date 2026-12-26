@@ -351,8 +351,8 @@ A downloaded module has no file `built-from'."
 BUILD is a plist with :library (the file cargo produced), :checkout,
 :package-dir (the directory of the package's Cargo.toml) and :start
 \(the time the build started).  The installed file gets the start time
-as its modification time; the file `built-from' records the checkout
-and the package directory."
+as its modification time; the file `built-from' records the checkout,
+the package directory and the hash of Cargo.lock."
   (let ((checkout (plist-get build :checkout)))
     (emrs-install--place
      module version
@@ -360,7 +360,9 @@ and the package directory."
        (copy-file (plist-get build :library) temp t)
        (when (plist-get build :start)
          (set-file-times temp (plist-get build :start))))
-     (concat checkout "\n" (or (plist-get build :package-dir) checkout) "\n"))))
+     (let ((lock-hash (emrs-install--lock-hash checkout)))
+       (concat checkout "\n" (or (plist-get build :package-dir) checkout) "\n"
+               (and lock-hash (concat "Cargo.lock " lock-hash "\n")))))))
 
 (defun emrs-install--no-prompt-reason ()
   "Return why the user cannot be asked a question now, or nil.
@@ -757,27 +759,44 @@ includes the end of the build output.  Return non-nil on success."
 
 ;;;; Staleness
 
-(defun emrs-install--stale-p (checkout file &optional package-dir)
+(defun emrs-install--lock-hash (checkout)
+  "Return the SHA-256 of the Cargo.lock of CHECKOUT, or nil without one."
+  (let ((lock (expand-file-name "Cargo.lock" checkout)))
+    (when (file-readable-p lock)
+      (with-temp-buffer
+        (set-buffer-multibyte nil)
+        (insert-file-contents-literally lock)
+        (secure-hash 'sha256 (current-buffer))))))
+
+(defun emrs-install--stale-p (checkout file &optional package-dir lock-hash)
   "Return non-nil if a source file is newer than FILE.
 The sources are the .rs files below src/, build.rs and Cargo.toml of
-PACKAGE-DIR (default CHECKOUT) and Cargo.lock of CHECKOUT."
+PACKAGE-DIR (default CHECKOUT) and Cargo.lock of CHECKOUT.  With
+LOCK-HASH, the hash of Cargo.lock after the build, that file counts as
+newer if its hash is another one: a build may write it after its start,
+which is the time of FILE."
   (let* ((pkg (or package-dir checkout))
          (sources (append
                    (let ((src (expand-file-name "src" pkg)))
                      (and (file-directory-p src)
                           (directory-files-recursively src "\\.rs\\'")))
                    (list (expand-file-name "build.rs" pkg)
-                         (expand-file-name "Cargo.toml" pkg)
-                         (expand-file-name "Cargo.lock" checkout)))))
-    (seq-some (lambda (source)
-                (and (file-exists-p source)
-                     (file-newer-than-file-p source file)))
-              sources)))
+                         (expand-file-name "Cargo.toml" pkg))
+                   (unless lock-hash
+                     (list (expand-file-name "Cargo.lock" checkout))))))
+    (or (seq-some (lambda (source)
+                    (and (file-exists-p source)
+                         (file-newer-than-file-p source file)))
+                  sources)
+        (and lock-hash
+             (not (equal (or (emrs-install--lock-hash checkout) lock-hash)
+                         lock-hash))))))
 
 (defun emrs-install--built-from (file)
   "Return what the file `built-from' next to the module FILE records.
-That is (CHECKOUT PACKAGE-DIR), or nil if there is no such file or the
-checkout is gone.  A marker of one line (an older format), or one
+That is (CHECKOUT PACKAGE-DIR), or (CHECKOUT PACKAGE-DIR LOCK-HASH) if
+the hash of Cargo.lock is recorded, or nil if there is no such file or
+the checkout is gone.  A marker of one line (an older format), or one
 whose package directory is gone, gives the checkout as PACKAGE-DIR."
   (let ((marker (expand-file-name "built-from" (file-name-directory file))))
     (when (file-readable-p marker)
@@ -788,12 +807,17 @@ whose package directory is gone, gives the checkout as PACKAGE-DIR."
                        (buffer-string))
                      "[\r\n]+" t "[ \t]+"))
              (checkout (car lines))
-             (package-dir (cadr lines)))
+             (package-dir (cadr lines))
+             (lock (nth 2 lines)))
         (when (and checkout (file-directory-p checkout))
-          (list checkout
-                (if (and package-dir (file-directory-p package-dir))
-                    package-dir
-                  checkout)))))))
+          (append (list checkout
+                        (if (and package-dir (file-directory-p package-dir))
+                            package-dir
+                          checkout))
+                  (when (and lock (string-match
+                                   "\\`Cargo\\.lock \\([0-9a-f]\\{64\\}\\)\\'"
+                                   lock))
+                    (list (match-string 1 lock)))))))))
 
 (defun emrs-install--start-build (module)
   "Start the build of MODULE and tell the user to run the command again."
@@ -812,7 +836,8 @@ batch mode says nothing."
                (not noninteractive)
                (not (emrs-install--loaded-p module))
                (emrs-install--checkout module)
-               (emrs-install--stale-p (car built-from) file (cadr built-from)))
+               (emrs-install--stale-p (car built-from) file (cadr built-from)
+                                      (nth 2 built-from)))
       (cond ((emrs-install--no-prompt-reason)
              (message "The %s module is older than its sources; M-x emrs-install-build rebuilds it"
                       module))
