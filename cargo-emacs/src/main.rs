@@ -95,8 +95,11 @@ fn run_build(args: &BuildArgs, packaging: Option<&Packaging>) -> Result<(), Fail
     let installs = plan_installs(&workspace, &artifacts)?;
     if let Some(p) = packaging.filter(|p| p.derived) {
         // Cargo can take the target from the environment or its configuration, which the tool does not see.
+        let target_dir = canonical(args.target_dir.as_ref().unwrap_or(&workspace.target_directory));
         for (_, library) in &installs {
-            if let Some(built) = platform_of_library(library).filter(|built| *built != p.platform) {
+            let built = platform_of_library(&canonical(library), &target_dir)
+                .map_err(|e| Failure::new(format!("cannot tell the platform of {}: {e}", library.display())))?;
+            if let Some(built) = built.filter(|built| *built != p.platform) {
                 return Err(Failure::new(format!(
                     "{} was built for {built}, not {}; Cargo took the target from its configuration or \
                      CARGO_BUILD_TARGET, so pass it with `--target`",
@@ -128,6 +131,11 @@ fn run_build(args: &BuildArgs, packaging: Option<&Packaging>) -> Result<(), Fail
         println!("{}", shown.display());
     }
     Ok(())
+}
+
+/// `path` without symbolic links and `..`, or unchanged if it does not exist.
+fn canonical(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn run_package(args: &PackageArgs) -> Result<(), Failure> {

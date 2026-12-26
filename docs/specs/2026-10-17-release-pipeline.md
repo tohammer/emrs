@@ -226,6 +226,7 @@ duration.
 | `--platform` without a value, or with characters outside the allowed set | Usage message, exit status 2 |
 | `rustc -vV` fails or has no `host:` line | Message with the error; exit status 1 |
 | The platform was derived (no `--platform`), but a library lies in `<target-dir>/<triple>/<profile>/` with a triple of another platform, because Cargo took the target from `CARGO_BUILD_TARGET` or its configuration | Message naming both platforms and `--target`; exit status 1; nothing is installed |
+| The platform was derived, but a library lies neither in `<target-dir>/<profile>/`, where Cargo builds for the host, nor below a triple of the table | Message naming the triple and `--platform`; exit status 1; nothing is installed |
 | `--zigbuild` and `cargo zigbuild` is not installed | Cargo's error is shown; exit with its status |
 
 In the workflow, every failure fails the run, and with `publish` true nothing
