@@ -94,4 +94,27 @@
     (should (equal exits '(stopped)))
     (should (eq (emrs-instance-state inst) 'stopped))))
 
+;;;; Example modules
+
+;; Only file systems of GNU/Linux take a name that is not UTF-8.
+(ert-deftest emrs-review-grep-streams-names-that-are-not-utf-8 ()
+  (skip-unless (eq system-type 'gnu/linux))
+  (let* ((root (make-temp-file "emrs-grep" t))
+         (raw (concat (encode-coding-string root 'utf-8) "/caf\351.txt"))
+         (grep (emrs-start 'grep-rs "grep" nil)))
+    (unwind-protect
+        (progn
+          (let ((coding-system-for-write 'utf-8))
+            (write-region "TODO raw\n" nil raw nil 'silent)
+            (write-region "TODO plain\n" nil (expand-file-name "größe.txt" root) nil 'silent))
+          (let* ((matches (emrs-call-stream-sync grep (list :grep :pattern "TODO" :root root) 5))
+                 (paths (mapcar (lambda (match) (plist-get match :path)) matches)))
+            (should (= (length paths) 2))
+            (should (member (expand-file-name "größe.txt" root) paths))
+            (should (member raw paths))
+            ;; Lisp can use the names as they are.
+            (should (cl-every #'file-exists-p paths))))
+      (emrs-stop grep)
+      (delete-directory root t))))
+
 ;;; emrs-rust-review-tests.el ends here

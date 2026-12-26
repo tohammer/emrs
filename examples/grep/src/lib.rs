@@ -10,7 +10,7 @@
 //! ```
 
 use emrs::{CancelToken, Context, Error, Reply, Service, StreamSender};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
@@ -21,9 +21,23 @@ enum Request {
 
 #[derive(Serialize)]
 struct Match {
+    #[serde(serialize_with = "path_to_lisp")]
     path: PathBuf,
     line_number: u64,
     preview: String,
+}
+
+/// A path as a string that Lisp file functions accept. `PathBuf` itself fails
+/// to serialize if it is not UTF-8, which would end the stream at the first
+/// such file. A unibyte string names the file by its exact bytes.
+fn path_to_lisp<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+    match path.to_str() {
+        Some(text) => serializer.serialize_str(text),
+        #[cfg(unix)]
+        None => serializer.serialize_bytes(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str())),
+        #[cfg(not(unix))]
+        None => serializer.serialize_str(&path.to_string_lossy()),
+    }
 }
 
 struct Grep;
