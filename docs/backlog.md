@@ -155,6 +155,17 @@ decision or were found while fixing.
 - **A timer that polls with `accept-process-output` while a callback is in
   a synchronous wait** gets nothing until that callback returns. It must
   use the synchronous functions (documented, ADR 0003).
+- **A synchronous wait inside a callback guesses whose stream it is.**
+  `emrs.el` cannot see whether a handler or a spawned task sends a stream,
+  so a wait is either paced too much or too little (ADR 0003): 100,000
+  items sent by a handler delay the answer by about 5 s, by 20 s beside
+  another fast stream of capacity 64, and beside one of capacity 1024 a
+  call ran into its timeout of 60 s. `emrs-call-stream-sync` and many short
+  waits in one callback still queue items of fast streams without a limit.
+  Recommended: the runtime reports with each drain whether an instance's
+  handler is still sending, and Lisp can fetch for one instance only, so
+  that other producers stay blocked. This changes the module interface
+  and needs a spec. No known user calls synchronously from a callback.
 - **Two modules in one repository** collide on artifact names and
   `SHA256SUMS` when the release workflow is called twice in one run.
   Support or document it.
