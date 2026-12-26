@@ -647,6 +647,39 @@ a name or a password, and `nsm-noninteractive' while the request ran."
                                       directory-files-no-dot-files-regexp)
                      '("1.0.0"))))))
 
+(ert-deftest emrs-install-test-rebuild-in-build-buffer-installs ()
+  ;; `g' in the build buffer runs `recompile'.
+  (skip-unless (executable-find emrs-install-cargo-program))
+  (emrs-install-test--with-env (dir _root)
+    (let* ((checkout (file-name-as-directory
+                      (file-truename (expand-file-name "co" dir))))
+           (installed (emrs-install--installed-file 'm "1.0.0"))
+           (compilation-ask-about-save nil)
+           first start)
+      (emrs-install-test--make-crate checkout)
+      (emrs-install-build 'm)
+      (emrs-install-test--wait-for-build 'm)
+      (setq first (emrs-install-test--sha installed))
+      (write-region "#[no_mangle]\npub extern \"C\" fn tiny_other() -> i32 { 7 }\n"
+                    nil (expand-file-name "src/lib.rs" checkout))
+      (setq start (current-time))
+      (with-current-buffer (emrs-install--buffer-name 'm)
+        (should (eq (key-binding "g") 'recompile))
+        (recompile))
+      (emrs-install-test--wait-for-build 'm)
+      (should-not (equal (emrs-install-test--sha installed) first))
+      ;; It has the start time of the second build.
+      (should (time-less-p (time-subtract start 1)
+                           (file-attribute-modification-time
+                            (file-attributes installed))))
+      (should-not (emrs-install--stale-p checkout installed))
+      ;; A package that registered a newer version meanwhile gets that one.
+      (emrs-install-register 'm :version "1.1.0"
+                             :source (expand-file-name "m.el" checkout))
+      (with-current-buffer (emrs-install--buffer-name 'm) (recompile))
+      (emrs-install-test--wait-for-build 'm)
+      (should (file-exists-p (emrs-install--installed-file 'm "1.1.0"))))))
+
 (ert-deftest emrs-install-test-download-removes-built-from ()
   (emrs-install-test--with-env (_dir root)
     (skip-unless (emrs-install-platform))

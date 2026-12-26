@@ -209,8 +209,9 @@ checkout ([ADR 0009](../decisions/0009-installer-builds-with-plain-cargo.md)).
   `*emrs-install <module>*`; cargo's messages go to a file in
   `<directory>/<module>/`, deleted when the build ends. When it finishes successfully, the library is
   installed under the registered version with `built-from`, and a message
-  says so, adding "restart Emacs to use it" if the module is loaded. A
-  second build of the same module while one runs is a `user-error`.
+  says so, adding "restart Emacs to use it" if the module is loaded. Building
+  again from the buffer (`g`) installs again, under the version registered
+  then. A second build of the same module while one runs is a `user-error`.
 - `emrs-install-build-sync` runs the same command with `call-process`, never
   signals and returns non-nil on success; a failure becomes a warning that
   in batch mode includes the last 30 lines of output. It is meant for

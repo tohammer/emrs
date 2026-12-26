@@ -656,12 +656,34 @@ Meant for `compilation-finish-functions'; it ignores other buffers."
 
 (add-hook 'compilation-finish-functions #'emrs-install--build-finished)
 
+(defvar-local emrs-install--build nil
+  "What the current build buffer builds: (MODULE VERSION BUILD).
+The value is as in `emrs-install--builds', but without :start.")
+(put 'emrs-install--build 'permanent-local t)
+
+(define-derived-mode emrs-install-build-mode compilation-mode "Compilation"
+  "Mode of the buffers in which `emrs-install-build' runs cargo.
+`compilation-start' turns it on before each run, also when the user
+builds again from the buffer, and it records that a build starts now."
+  :interactive nil
+  (when emrs-install--build
+    (pcase-let ((`(,module ,version ,build) emrs-install--build))
+      (puthash (buffer-name)
+               (list module
+                     (or (plist-get (gethash module emrs-install--registry)
+                                    :version)
+                         version)
+                     (append (list :start (current-time)) build))
+               emrs-install--builds))))
+
 ;;;###autoload
 (defun emrs-install-build (module)
   "Build the registered MODULE with cargo, asynchronously.
 The output goes to the buffer `*emrs-install MODULE*'.  On success the
 module is installed as its registered version; a running Emacs needs a
-restart to use a rebuilt module.  Return the build process."
+restart to use a rebuilt module.  Building again in that buffer with
+\\<compilation-mode-map>\\[recompile] installs the module again.
+Return the build process."
   (interactive (list (emrs-install--read-module)))
   (let ((version (plist-get (emrs-install--entry module) :version))
         (name (emrs-install--buffer-name module)))
@@ -671,7 +693,8 @@ restart to use a rebuilt module.  Return the build process."
            (program (emrs-install--program))
            (build (emrs-install--prepare-build module checkout program))
            (messages (emrs-install--messages-file module))
-           (start (current-time))
+           (entry (list module version
+                        (append (list :messages messages) build)))
            (default-directory checkout)
            (buffer (compilation-start
                     (concat
@@ -681,11 +704,11 @@ restart to use a rebuilt module.  Return the build process."
                                        module checkout))
                                 " ")
                      " > " (shell-quote-argument messages))
-                    'compilation-mode
-                    (lambda (_mode) name))))
-      (puthash name (list module version
-                          (append (list :start start :messages messages) build))
-               emrs-install--builds)
+                    'emrs-install-build-mode
+                    (lambda (_mode)
+                      (with-current-buffer (get-buffer-create name)
+                        (setq emrs-install--build entry))
+                      name))))
       (get-buffer-process buffer))))
 
 (defun emrs-install--output-tail (buffer &optional lines)
