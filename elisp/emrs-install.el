@@ -206,6 +206,17 @@ On Windows, file:///C:/dir/file names C:/dir/file."
     (let (kill-buffer-query-functions)
       (kill-buffer buffer))))
 
+(defun emrs-install--insecure-redirect (url status)
+  "Return the target of a redirect of URL that is not https, or nil.
+STATUS is the plist that `url-retrieve' passes to its callback.  Return
+nil if URL is not https itself."
+  (when (string-prefix-p "https://" url t)
+    (seq-some (pcase-lambda (`(,key ,value))
+                (and (eq key :redirect)
+                     (not (string-prefix-p "https://" value t))
+                     value))
+              (seq-partition status 2))))
+
 (defun emrs-install--retrieve (url)
   "Retrieve URL with `url-retrieve' and return the response body.
 Wait until the callback runs; stop when no data arrives for
@@ -260,6 +271,10 @@ certificate, which it then refuses."
                   (emrs-install--fetch-fail url "connection closed"))))
             (unless done (accept-process-output nil 0.05)))
           (with-current-buffer data-buffer
+            (let ((target (emrs-install--insecure-redirect url status)))
+              (when target
+                (emrs-install--fetch-fail
+                 url (format "redirected to %s, which is not https" target))))
             (let ((err (plist-get status :error)))
               (when err
                 (emrs-install--fetch-fail url (error-message-string err))))

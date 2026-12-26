@@ -12,6 +12,7 @@
 (require 'cl-lib)
 (require 'emrs-install)
 (require 'auth-source)
+(require 'network-stream)
 
 (defvar nsm-noninteractive)
 (defvar url-http-real-basic-auth-storage)
@@ -341,6 +342,40 @@ BINDINGS is (URL) naming the variable for the base URL of the server."
     (let ((processes (process-list)) (buffers (buffer-list)))
       (should (equal (emrs-install--fetch (concat url "from")) "ok"))
       (should-not (emrs-install-test--http-leftovers processes buffers)))))
+
+(ert-deftest emrs-install-test-http-redirect-leaves-https ()
+  ;; The server speaks plain HTTP; connections for https URLs lose their
+  ;; TLS here, so that url.el follows the redirects itself.
+  (let ((open (symbol-function 'open-network-stream))
+        (locations nil))
+    (emrs-install-test--with-server (url)
+        (lambda (proc)
+          (emrs-install-test--send
+           proc
+           (if-let* ((location (pop locations)))
+               (format "HTTP/1.1 302 Found\r\nLocation: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                       location)
+             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")))
+      (cl-letf (((symbol-function 'open-network-stream)
+                 (lambda (name buffer host service &rest parameters)
+                   (apply open name buffer host service
+                          (plist-put (copy-sequence parameters)
+                                     :type 'plain)))))
+        (let* ((emrs-install-timeout 10)
+               (http (concat url "to"))
+               (https (concat "https" (string-remove-prefix "http" http)))
+               (fetch (lambda (&rest targets)
+                        (setq locations targets)
+                        (emrs-install--fetch https))))
+          (should (equal (funcall fetch https) "ok"))
+          ;; Also when a later redirect returns to https.
+          (dolist (targets (list (list http) (list http https)
+                                 (list https http)))
+            (let ((err (should-error (apply fetch targets)
+                                     :type 'emrs-install--fetch-failed)))
+              (should (equal (cdr err)
+                             (list https (format "redirected to %s, which is not https"
+                                                 http)))))))))))
 
 (ert-deftest emrs-install-test-http-timeout-is-idle ()
   ;; Five bytes 0.4 s apart: longer in total than the timeout, but never

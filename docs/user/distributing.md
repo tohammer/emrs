@@ -183,7 +183,7 @@ Inputs of `module-release.yml`:
 | Key | Description |
 |---|---|
 | `:version` | Required. The crate version; between releases `X.Y.Z-snapshot` |
-| `:url` | Base URL of the releases, `https://` or `file:`; the files of a version are at `<url>/v<version>/`. Without it nothing is downloaded |
+| `:url` | Base URL of the releases, `https://` or `file:`; the files of a version are at `<url>/v<version>/`. A redirect from `https://` to `http://` fails the download. Without it nothing is downloaded |
 | `:source` | A file of the package; the nearest directory above it with a `Cargo.toml` is the checkout to build from |
 | `:package` | The Cargo package to build, in a workspace with several |
 

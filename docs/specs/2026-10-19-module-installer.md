@@ -247,6 +247,7 @@ options. The release section changes `1.3.0-dev` to
 | User declines the download | Go on to the build step |
 | Network error, timeout, HTTP status other than 200 | Message with the URL of the file that failed and the reason; go on to the build step |
 | The server asks for a login, or its certificate is not trusted, where nobody can answer (batch mode, daemon without a client's frame) | No question; like a network error |
+| A redirect of an `https://` URL leads to a URL that is not https | Like a network error, naming the target; also when a later redirect returns to https |
 | Checksum line missing for the file | Like a failed download |
 | Checksum mismatch | `user-error` with file and both checksums; nothing installed; no build offered |
 | Install directory not writable, rename fails | `user-error` with path and system error; temporary file removed. On Windows the message adds that a loaded module cannot be replaced before a restart |
