@@ -438,7 +438,8 @@ checksum mismatch."
   "Running asynchronous builds by build buffer name.
 Each value is (MODULE VERSION BUILD), with the module and version
 captured when the build started and BUILD the plist that
-`emrs-install--install-library' takes.")
+`emrs-install--install-library' takes.  It also has :messages, the file
+that receives the messages of cargo.")
 
 (defun emrs-install--loaded-p (module)
   "Return non-nil if MODULE is loaded in this Emacs."
@@ -458,11 +459,13 @@ captured when the build started and BUILD the plist that
 
 (defun emrs-install--build-arguments (module checkout)
   "Return the arguments of the cargo command that builds MODULE in CHECKOUT.
-The target directory is explicit, so neither CARGO_TARGET_DIR nor the
-cargo configuration can move the library."
+The target directory is explicit, so that a build does not depend on
+CARGO_TARGET_DIR.  Cargo reports the files it produced on standard
+output and errors in the code, as usual, on standard error."
   (let ((package (plist-get (gethash module emrs-install--registry) :package)))
-    (append (list "build" "--release" "--target-dir"
-                  (expand-file-name "target" checkout))
+    (append (list "build" "--release"
+                  "--message-format=json-render-diagnostics"
+                  "--target-dir" (expand-file-name "target" checkout))
             (and package (list "-p" package)))))
 
 (defun emrs-install--package (metadata checkout package)
@@ -491,69 +494,125 @@ METADATA and PACKAGE are as for `emrs-install--package'."
         (file-name-as-directory (file-name-directory (expand-file-name path)))
       checkout)))
 
-(defun emrs-install--library-file (metadata checkout package)
-  "Return the library file that building PACKAGE in CHECKOUT produces.
+(defun emrs-install--cdylib-package (metadata checkout package)
+  "Return the package that building PACKAGE in CHECKOUT builds.
 METADATA and PACKAGE are as for `emrs-install--package'.  Signal a
 `user-error' if there is no such package or it has no cdylib."
-  (let* ((pkg (emrs-install--package metadata checkout package))
-         (target (seq-find
-                  (lambda (tg)
-                    (or (member "cdylib" (alist-get 'kind tg))
-                        (member "cdylib" (alist-get 'crate_types tg))))
-                  (alist-get 'targets pkg))))
-    (unless target
+  (let ((pkg (emrs-install--package metadata checkout package)))
+    (unless (seq-some (lambda (target)
+                        (or (member "cdylib" (alist-get 'kind target))
+                            (member "cdylib" (alist-get 'crate_types target))))
+                      (alist-get 'targets pkg))
       (user-error "Package %s has no cdylib target; add crate-type = [\"cdylib\"] to its [lib] section"
                   (alist-get 'name pkg)))
-    (expand-file-name
-     (concat "target/release/"
-             (if (eq system-type 'windows-nt) "" "lib")
-             (replace-regexp-in-string "-" "_" (alist-get 'name target))
-             module-file-suffix)
-     checkout)))
+    pkg))
+
+(defun emrs-install--built-library (output package)
+  "Return the library of PACKAGE that cargo reports in OUTPUT.
+OUTPUT is the standard output of `cargo build' with JSON messages,
+PACKAGE a package of `cargo metadata'.  Only cargo knows the place: a
+build target from CARGO_BUILD_TARGET or the cargo configuration adds a
+directory.  Signal a `user-error' if there is not exactly one library
+for this system."
+  (let (files)
+    (dolist (line (split-string output "[\r\n]+" t))
+      (let ((message (and (string-prefix-p "{" line)
+                          (ignore-errors
+                            (json-parse-string line :object-type 'alist
+                                               :array-type 'list)))))
+        (when (and (equal (alist-get 'reason message) "compiler-artifact")
+                   (equal (alist-get 'package_id message)
+                          (alist-get 'id package))
+                   (member "cdylib" (alist-get 'crate_types
+                                               (alist-get 'target message))))
+          (dolist (file (alist-get 'filenames message))
+            (when (and (string-suffix-p module-file-suffix file)
+                       (not (member file files)))
+              (push file files))))))
+    (cond ((null files)
+           (user-error "Cargo reported no %s library of the package %s; check the build target in the cargo configuration and CARGO_BUILD_TARGET"
+                       module-file-suffix (alist-get 'name package)))
+          ((cdr files)
+           (user-error "Cargo built the package %s for several targets: %s"
+                       (alist-get 'name package)
+                       (string-join (sort files #'string<) ", "))))
+    (car files)))
+
+(defun emrs-install--call-cargo (program arguments buffer)
+  "Run cargo PROGRAM with ARGUMENTS in `default-directory' and wait.
+Insert its error output into BUFFER.  Return (STATUS OUTPUT), the value
+of `call-process' and the standard output."
+  (let ((stderr (make-temp-file "emrs-install-stderr")))
+    (unwind-protect
+        (with-temp-buffer
+          (let* ((coding-system-for-read 'utf-8)
+                 (status (apply #'call-process program nil (list t stderr) nil
+                                arguments)))
+            (with-current-buffer buffer (insert-file-contents stderr))
+            (list status (buffer-string))))
+      (ignore-errors (delete-file stderr)))))
 
 (defun emrs-install--metadata (checkout program)
   "Return the parsed output of `cargo metadata' in CHECKOUT.
 PROGRAM is the cargo program.  Signal a `user-error' if that fails,
 with the error output of cargo."
-  (let ((default-directory checkout)
-        (stderr (make-temp-file "emrs-install-stderr")))
-    (unwind-protect
-        (with-temp-buffer
-          (let ((status (call-process program nil (list t stderr) nil
-                                      "metadata" "--no-deps"
-                                      "--format-version" "1")))
-            (unless (eql status 0)
-              (user-error "`%s metadata' failed in %s: %s" program checkout
-                          (with-temp-buffer
-                            (insert-file-contents stderr)
-                            (string-trim (buffer-string)))))
-            (goto-char (point-min))
-            (condition-case nil
-                (json-parse-buffer :object-type 'alist :array-type 'list)
-              (error (user-error "`%s metadata' gave no JSON in %s"
-                                 program checkout)))))
-      (ignore-errors (delete-file stderr)))))
+  (let ((default-directory checkout))
+    (with-temp-buffer
+      (pcase-let ((`(,status ,output)
+                   (emrs-install--call-cargo
+                    program '("metadata" "--no-deps" "--format-version" "1")
+                    (current-buffer))))
+        (unless (eql status 0)
+          (user-error "`%s metadata' failed in %s: %s" program checkout
+                      (string-trim (buffer-string))))
+        (condition-case nil
+            (json-parse-string output :object-type 'alist :array-type 'list)
+          (error (user-error "`%s metadata' gave no JSON in %s"
+                             program checkout)))))))
 
 (defun emrs-install--prepare-build (module checkout program)
   "Return the build plist of MODULE in CHECKOUT, using cargo PROGRAM.
-It has :library, :checkout and :package-dir; see
-`emrs-install--install-library'.  Run `cargo metadata'; signal a
-`user-error' if that fails or the package has no cdylib."
+It has :package (see `emrs-install--package'), :checkout and
+:package-dir (see `emrs-install--install-library').  Run `cargo
+metadata'; signal a `user-error' if that fails or the package has no
+cdylib."
   (let ((package (plist-get (gethash module emrs-install--registry) :package))
         (metadata (emrs-install--metadata checkout program)))
-    (list :library (emrs-install--library-file metadata checkout package)
+    (list :package (emrs-install--cdylib-package metadata checkout package)
           :checkout checkout
           :package-dir (emrs-install--package-dir metadata checkout package))))
 
-(defun emrs-install--install-built (module version build)
-  "Install the library of BUILD as MODULE of VERSION.
-BUILD is the plist of `emrs-install--install-library'.  Return the
-installed file; signal a `user-error' if the library is missing."
-  (let ((library (plist-get build :library)))
+(defun emrs-install--install-built (module version build output)
+  "Install the library that BUILD produced as MODULE of VERSION.
+BUILD is the plist of `emrs-install--prepare-build', with :start added.
+OUTPUT is the standard output of cargo.  Return the installed file;
+signal a `user-error' if there is no library."
+  (let ((library (emrs-install--built-library output
+                                              (plist-get build :package))))
     (unless (file-exists-p library)
-      (user-error "Cargo produced no %s; the package needs crate-type = [\"cdylib\"]"
-                  library))
-    (emrs-install--install-library module version build)))
+      (user-error "The library %s that cargo reported does not exist" library))
+    (emrs-install--install-library
+     module version (append (list :library library) build))))
+
+(defun emrs-install--messages-file (module)
+  "Return a new file name for the messages of cargo when building MODULE.
+The file lies in the install directory, where other users cannot put a
+file of that name: its content decides which library is installed."
+  (let ((dir (expand-file-name (symbol-name module) emrs-install-directory)))
+    (condition-case err
+        (make-directory dir t)
+      (file-error (user-error "Cannot create %s: %s" dir
+                              (error-message-string err))))
+    (make-temp-name (expand-file-name ".cargo-messages-" dir))))
+
+(defun emrs-install--file-text (file)
+  "Return the text of FILE, or an empty string if it does not exist."
+  (if (file-exists-p file)
+      (with-temp-buffer
+        (let ((coding-system-for-read 'utf-8))
+          (insert-file-contents file))
+        (buffer-string))
+    ""))
 
 (defun emrs-install--source-checkout (module)
   "Return the checkout of MODULE or signal a `user-error'."
@@ -583,13 +642,17 @@ Meant for `compilation-finish-functions'; it ignores other buffers."
     (when info
       (remhash name emrs-install--builds)
       (pcase-let ((`(,module ,version ,build) info))
-        (if (not (equal message "finished\n"))
-            (message "%s module build failed (see %s)" module name)
-          (condition-case err
-              (progn (emrs-install--install-built module version build)
-                     (message "%s" (emrs-install--built-message module)))
-            (error (message "%s module build failed: %s" module
-                            (error-message-string err)))))))))
+        (unwind-protect
+            (if (not (equal message "finished\n"))
+                (message "%s module build failed (see %s)" module name)
+              (condition-case err
+                  (progn (emrs-install--install-built
+                          module version build
+                          (emrs-install--file-text (plist-get build :messages)))
+                         (message "%s" (emrs-install--built-message module)))
+                (error (message "%s module build failed: %s" module
+                                (error-message-string err)))))
+          (ignore-errors (delete-file (plist-get build :messages))))))))
 
 (add-hook 'compilation-finish-functions #'emrs-install--build-finished)
 
@@ -607,17 +670,21 @@ restart to use a rebuilt module.  Return the build process."
     (let* ((checkout (emrs-install--source-checkout module))
            (program (emrs-install--program))
            (build (emrs-install--prepare-build module checkout program))
+           (messages (emrs-install--messages-file module))
            (start (current-time))
            (default-directory checkout)
            (buffer (compilation-start
-                    (mapconcat #'shell-quote-argument
-                               (cons program
-                                     (emrs-install--build-arguments
-                                      module checkout))
-                               " ")
+                    (concat
+                     (mapconcat #'shell-quote-argument
+                                (cons program
+                                      (emrs-install--build-arguments
+                                       module checkout))
+                                " ")
+                     " > " (shell-quote-argument messages))
                     'compilation-mode
                     (lambda (_mode) name))))
-      (puthash name (list module version (plist-put build :start start))
+      (puthash name (list module version
+                          (append (list :start start :messages messages) build))
                emrs-install--builds)
       (get-buffer-process buffer))))
 
@@ -641,19 +708,21 @@ includes the end of the build output.  Return non-nil on success."
              (build (emrs-install--prepare-build module checkout program))
              (default-directory checkout)
              (name (emrs-install--buffer-name module))
-             buffer status)
+             buffer status output)
         (when (get-buffer-process name)
           (user-error "The %s module is being built (see %s)" module name))
         (when (get-buffer name) (kill-buffer name))
         (setq buffer (get-buffer-create name))
         (setq build (plist-put build :start (current-time)))
-        (setq status (apply #'call-process program nil buffer nil
-                            (emrs-install--build-arguments module checkout)))
+        (pcase-setq `(,status ,output)
+                    (emrs-install--call-cargo
+                     program (emrs-install--build-arguments module checkout)
+                     buffer))
         (unless (eql status 0)
           (if noninteractive
               (error "The build failed:\n%s" (emrs-install--output-tail buffer))
             (error "The build failed (see %s)" (buffer-name buffer))))
-        (emrs-install--install-built module version build)
+        (emrs-install--install-built module version build output)
         (message "%s" (emrs-install--built-message module))
         t)
     (error

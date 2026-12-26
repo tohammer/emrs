@@ -197,16 +197,17 @@ A package calls `emrs-install-load` where it calls `emrs-load-module` today.
 checkout ([ADR 0009](../decisions/0009-installer-builds-with-plain-cargo.md)).
 
 - Command: `emrs-install-cargo-program` (default `"cargo"`) with
-  `build --release --target-dir <checkout>/target`, plus `-p <package>` if
-  registered, run in the checkout. A missing program is a `user-error` that
+  `build --release --message-format=json-render-diagnostics --target-dir
+  <checkout>/target`, plus `-p <package>` if registered, run in the checkout. A missing program is a `user-error` that
   names the option.
-- The library is the cdylib target of the package in
-  `cargo metadata --no-deps --format-version 1` (the registered package, or
-  else the package whose manifest is the checkout's `Cargo.toml`):
-  `<checkout>/target/release/<prefix><name><module-file-suffix>`, with `-` in
-  `<name>` replaced by `_` and `<prefix>` `lib` except on Windows.
+- The package is the registered one, or else the one whose manifest is the
+  checkout's `Cargo.toml`, in `cargo metadata --no-deps --format-version 1`.
+  The library is the file ending in `module-file-suffix` in the
+  `compiler-artifact` message for its cdylib target, so a build target from
+  `CARGO_BUILD_TARGET` or the cargo configuration is respected.
 - The asynchronous build runs in the compilation buffer
-  `*emrs-install <module>*`. When it finishes successfully, the library is
+  `*emrs-install <module>*`; cargo's messages go to a file in
+  `<directory>/<module>/`, deleted when the build ends. When it finishes successfully, the library is
   installed under the registered version with `built-from`, and a message
   says so, adding "restart Emacs to use it" if the module is loaded. A
   second build of the same module while one runs is a `user-error`.
@@ -254,7 +255,7 @@ options. The release section changes `1.3.0-dev` to
 | Cargo not found | `user-error` naming `emrs-install-cargo-program` |
 | Build fails | Asynchronous: message pointing to the compilation buffer. Synchronous: warning, with the output tail in batch mode |
 | `cargo metadata` fails or finds no cdylib | `user-error` before the build starts, with Cargo's error output or naming the package and `crate-type = ["cdylib"]` |
-| The library is missing after the build | Asynchronous: message; synchronous: warning; naming the library file |
+| Cargo reports no library with `module-file-suffix` for the package, or libraries for several targets | Asynchronous: message; synchronous: warning; naming the package and the build target settings, or the libraries. Nothing is installed |
 | Loaded module reports another version | Warning, once per module |
 | Loading fails | `user-error` with the details listed under Loading |
 
@@ -278,6 +279,8 @@ like the existing suite. They use a temporary `emrs-install-directory`, a
 - Local build: `emrs-install-build-sync` on the emrs-test module crate of
   this repository (`:source` a file in `tests/emrs-test-module/`,
   `:package "emrs-test-module"`) installs the library with `built-from`.
+  With `CARGO_BUILD_TARGET` set and an old library in `target/release/`, the
+  new library is installed.
 - Stale check: a temporary fake checkout with a module file older and newer
   than its sources.
 - Loading, in a separate `emacs --batch --module-assertions` process (the

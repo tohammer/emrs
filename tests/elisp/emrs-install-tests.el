@@ -585,6 +585,68 @@ a name or a password, and `nsm-noninteractive' while the request ran."
                 (file-name-directory
                  (emrs-install--installed-file 'emrs-test "0.1.0"))))))))
 
+(defun emrs-install-test--make-crate (checkout)
+  "Make a crate without dependencies in CHECKOUT and register it as `m'."
+  (make-directory (expand-file-name "src" checkout) t)
+  (write-region (concat "[package]\nname = \"tiny-mod\"\nversion = \"1.0.0\"\n"
+                        "edition = \"2021\"\n[lib]\ncrate-type = [\"cdylib\"]\n"
+                        "[workspace]\n")
+                nil (expand-file-name "Cargo.toml" checkout))
+  (write-region "#[no_mangle]\npub extern \"C\" fn tiny_answer() -> i32 { 42 }\n"
+                nil (expand-file-name "src/lib.rs" checkout))
+  (write-region "" nil (expand-file-name "m.el" checkout))
+  (emrs-install-register 'm :version "1.0.0"
+                         :source (expand-file-name "m.el" checkout)))
+
+(defun emrs-install-test--host-triple ()
+  "Return the target triple that rustc builds for by default."
+  (with-temp-buffer
+    (call-process "rustc" nil t nil "-vV")
+    (goto-char (point-min))
+    (and (re-search-forward "^host: \\(\\S-+\\)" nil t) (match-string 1))))
+
+(defun emrs-install-test--wait-for-build (module)
+  "Wait until the asynchronous build of MODULE has ended."
+  (let ((name (emrs-install--buffer-name module))
+        (deadline (+ (float-time) 300)))
+    (while (and (< (float-time) deadline)
+                (or (get-buffer-process name)
+                    (gethash name emrs-install--builds)))
+      (accept-process-output nil 0.05))))
+
+(ert-deftest emrs-install-test-build-takes-library-from-cargo ()
+  ;; With a build target, cargo writes to target/<triple>/release/; an old
+  ;; library in target/release/ must not be taken for the result.
+  (skip-unless (and (executable-find emrs-install-cargo-program)
+                    (executable-find "rustc")))
+  (emrs-install-test--with-env (dir _root)
+    (let* ((checkout (file-name-as-directory
+                      (file-truename (expand-file-name "co" dir))))
+           (triple (emrs-install-test--host-triple))
+           (process-environment (cons (concat "CARGO_BUILD_TARGET=" triple)
+                                      process-environment))
+           (name (concat (if (eq system-type 'windows-nt) "" "lib")
+                         "tiny_mod" module-file-suffix))
+           (old (expand-file-name (concat "target/release/" name) checkout))
+           (new (expand-file-name (format "target/%s/release/%s" triple name)
+                                  checkout))
+           (installed (emrs-install--installed-file 'm "1.0.0")))
+      (emrs-install-test--make-crate checkout)
+      (make-directory (file-name-directory old) t)
+      (write-region "old" nil old)
+      (should (emrs-install-build-sync 'm))
+      (should (equal (emrs-install-test--sha installed)
+                     (emrs-install-test--sha new)))
+      (delete-file installed)
+      (emrs-install-build 'm)
+      (emrs-install-test--wait-for-build 'm)
+      (should (equal (emrs-install-test--sha installed)
+                     (emrs-install-test--sha new)))
+      ;; The file with cargo's messages is gone.
+      (should (equal (directory-files (expand-file-name "m" dir) nil
+                                      directory-files-no-dot-files-regexp)
+                     '("1.0.0"))))))
+
 (ert-deftest emrs-install-test-download-removes-built-from ()
   (emrs-install-test--with-env (_dir root)
     (skip-unless (emrs-install-platform))
@@ -609,7 +671,7 @@ a name or a password, and `nsm-noninteractive' while the request ran."
           "{\"kind\":[\"cdylib\"],\"crate_types\":[\"cdylib\"],\"name\":\"my-mod\"}]}]}")
   "Recorded `cargo metadata' output; %s is the manifest of the second package.")
 
-(ert-deftest emrs-install-test-library-file ()
+(ert-deftest emrs-install-test-cdylib-package ()
   (emrs-install-test--with-env (dir _root)
     (let* ((checkout (file-name-as-directory (file-truename dir)))
            (manifest (expand-file-name "Cargo.toml" checkout))
@@ -617,24 +679,53 @@ a name or a password, and `nsm-noninteractive' while the request ran."
                       (format emrs-install-test--metadata manifest)
                       :object-type 'alist :array-type 'list)))
       (write-region "" nil manifest)
-      (let ((system-type 'gnu/linux))
-        (should (equal (emrs-install--library-file metadata checkout nil)
-                       (concat checkout "target/release/libmy_mod"
-                               module-file-suffix)))
-        (should (equal (emrs-install--library-file metadata checkout "my-mod")
-                       (concat checkout "target/release/libmy_mod"
-                               module-file-suffix))))
-      (let ((system-type 'windows-nt))
-        (cl-letf (((symbol-function 'file-truename) #'identity))
-          (should (equal (emrs-install--library-file metadata checkout nil)
-                         (concat checkout "target/release/my_mod"
-                                 module-file-suffix)))))
-      (let ((err (should-error (emrs-install--library-file metadata checkout "other")
+      (dolist (package '(nil "my-mod"))
+        (should (equal (alist-get 'name (emrs-install--cdylib-package
+                                         metadata checkout package))
+                       "my-mod")))
+      (let ((err (should-error (emrs-install--cdylib-package metadata checkout "other")
                                :type 'user-error)))
         (should (string-match-p "other" (cadr err)))
         (should (string-match-p "crate-type = \\[\"cdylib\"\\]" (cadr err))))
-      (should-error (emrs-install--library-file metadata checkout "missing")
+      (should-error (emrs-install--cdylib-package metadata checkout "missing")
                     :type 'user-error))))
+
+(defun emrs-install-test--artifact (id crate-type &rest files)
+  "Return the message of cargo that package ID produced FILES.
+CRATE-TYPE is the crate type of the target."
+  (concat (json-serialize
+           `(:reason "compiler-artifact" :package_id ,id
+             :target (:name "x" :crate_types [,crate-type])
+             :filenames ,(vconcat files)))
+          "\n"))
+
+(ert-deftest emrs-install-test-built-library ()
+  (let ((package '((id . "path+file:///x#my-mod@1.0.0") (name . "my-mod")))
+        (id "path+file:///x#my-mod@1.0.0")
+        (lib (concat "/t/release/libmy_mod" module-file-suffix)))
+    (should (equal (emrs-install--built-library
+                    (concat "a line of a build script\n{not JSON}\n"
+                            (emrs-install-test--artifact
+                             "other" "cdylib" (concat "/t/o" module-file-suffix))
+                            (emrs-install-test--artifact
+                             id "bin" (concat "/t/bin" module-file-suffix))
+                            (emrs-install-test--artifact
+                             id "cdylib" "/t/release/my_mod.pdb" lib)
+                            "{\"reason\":\"build-finished\",\"success\":true}\n")
+                    package)
+                   lib))
+    ;; A library for another system, or for several targets.
+    (let ((err (should-error (emrs-install--built-library
+                              (emrs-install-test--artifact id "cdylib" "/t/a.wasm")
+                              package)
+                             :type 'user-error)))
+      (should (string-match-p "my-mod.*CARGO_BUILD_TARGET" (cadr err))))
+    (should-error (emrs-install--built-library
+                   (concat (emrs-install-test--artifact id "cdylib" lib)
+                           (emrs-install-test--artifact
+                            id "cdylib" (concat "/t/two" module-file-suffix)))
+                   package)
+                  :type 'user-error)))
 
 (ert-deftest emrs-install-test-stale ()
   (emrs-install-test--with-env (dir _root)
@@ -791,15 +882,17 @@ BINDINGS is (FILE) naming the variable for the installed file."
 (ert-deftest emrs-install-test-build-finished-hook ()
   (emrs-install-test--with-env (dir _root)
     (emrs-install-register 'm :version "2.0.0")
-    (let* ((lib (expand-file-name "lib.so" dir))
+    (let* ((lib (expand-file-name (concat "lib" module-file-suffix) dir))
            (name (emrs-install--buffer-name 'm))
            (buffer (get-buffer-create name))
            (start (time-subtract nil 3600))
            (co (file-name-as-directory dir))
            (pkg (file-name-as-directory (expand-file-name "pkg" dir)))
+           (messages (expand-file-name "messages" dir))
            (entry (list 'm "1.0.0"
-                        (list :library lib :checkout co :package-dir pkg
-                              :start start)))
+                        (list :package '((id . "m-id") (name . "m"))
+                              :checkout co :package-dir pkg
+                              :messages messages :start start)))
            (emrs-install--builds (make-hash-table :test 'equal)))
       (write-region "lib" nil lib)
       (unwind-protect
@@ -817,8 +910,11 @@ BINDINGS is (FILE) naming the variable for the installed file."
             ;; Success installs under the version captured at the start,
             ;; with the start time as modification time.
             (puthash name entry emrs-install--builds)
+            (write-region (emrs-install-test--artifact "m-id" "cdylib" lib)
+                          nil messages)
             (emrs-install--build-finished buffer "finished\n")
             (should (zerop (hash-table-count emrs-install--builds)))
+            (should-not (file-exists-p messages))
             (let ((file (emrs-install--installed-file 'm "1.0.0")))
               (should (file-exists-p file))
               (should-not (file-exists-p (emrs-install--installed-file 'm "2.0.0")))
