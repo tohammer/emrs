@@ -123,7 +123,8 @@ cargo install --git https://github.com/tohammer/emrs cargo-emacs
   `[package.metadata.emacs-module] name = "emrs-test"`.
 - `tests/run-ert.sh` and `examples/run-examples.sh` replace `cargo build`
   and the copy loops with
-  `cargo run -q -p cargo-emacs -- build -p <package>...` and put
+  `cargo run -q -p cargo-emacs -- build --dir <root>/target/emacs -p
+  <package>...` (`--dir`, so that `CARGO_TARGET_DIR` does not move it) and put
   `target/emacs` on the load path instead of `target/elisp`.
 - The CI job "Minimum supported Rust" also checks `cargo-emacs`.
 
