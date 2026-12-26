@@ -151,6 +151,12 @@ impl<'e> De<'e> {
         }
     }
 
+    /// The text of a value that is known to be a string.
+    fn text(&self) -> Result<String> {
+        let bytes = self.env.string_bytes(self.value)?;
+        bytes.and_then(|bytes| String::from_utf8(bytes).ok()).ok_or_else(|| DeError::msg("string is not valid UTF-8"))
+    }
+
     fn int_parts(&self) -> Result<(bool, u128)> {
         if self.kind()? != Kind::Int {
             return Err(self.mismatch("integer"));
@@ -339,7 +345,7 @@ impl<'de> de::Deserializer<'de> for De<'_> {
                 visitor.visit_char(c.ok_or_else(|| DeError::msg("integer is not a valid character"))?)
             }
             Kind::Str => {
-                let s = self.env.string(self.value)?;
+                let s = self.text()?;
                 let mut chars = s.chars();
                 match (chars.next(), chars.next()) {
                     (Some(c), None) => visitor.visit_char(c),
@@ -356,7 +362,7 @@ impl<'de> de::Deserializer<'de> for De<'_> {
 
     fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         match self.kind()? {
-            Kind::Str => visitor.visit_string(self.env.string(self.value)?),
+            Kind::Str => visitor.visit_string(self.text()?),
             _ => Err(self.mismatch("string")),
         }
     }
@@ -367,7 +373,9 @@ impl<'de> de::Deserializer<'de> for De<'_> {
 
     fn deserialize_byte_buf<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         match self.kind()? {
-            Kind::Str => visitor.visit_byte_buf(self.env.string_bytes(self.value)?),
+            Kind::Str => visitor.visit_byte_buf(self.env.string_bytes(self.value)?.ok_or_else(|| {
+                DeError::msg("multibyte string with raw bytes has no UTF-8 form; pass a unibyte string")
+            })?),
             _ => Err(self.mismatch("string")),
         }
     }
@@ -701,27 +709,66 @@ mod tests {
         assert_eq!(de::<Option<i32>>("3"), Ok(Some(3)));
     }
 
+    #[derive(Debug, PartialEq)]
+    struct Raw(Vec<u8>);
+
+    impl<'de> Deserialize<'de> for Raw {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl serde::de::Visitor<'_> for V {
+                type Value = Raw;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("bytes")
+                }
+                fn visit_byte_buf<E>(self, v: Vec<u8>) -> Result<Raw, E> {
+                    Ok(Raw(v))
+                }
+            }
+            d.deserialize_byte_buf(V)
+        }
+    }
+
     #[test]
     fn bytes_from_unibyte_and_multibyte_strings() {
-        #[derive(Debug, PartialEq)]
-        struct Raw(Vec<u8>);
-        impl<'de> Deserialize<'de> for Raw {
-            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                struct V;
-                impl serde::de::Visitor<'_> for V {
-                    type Value = Raw;
-                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                        f.write_str("bytes")
-                    }
-                    fn visit_byte_buf<E>(self, v: Vec<u8>) -> Result<Raw, E> {
-                        Ok(Raw(v))
-                    }
-                }
-                d.deserialize_byte_buf(V)
-            }
-        }
         assert_eq!(de::<Raw>("#b(0 200 255)"), Ok(Raw(vec![0, 200, 255])));
         assert_eq!(de::<Raw>("\"é\""), Ok(Raw(vec![0xC3, 0xA9])));
+    }
+
+    #[test]
+    fn strings_that_are_not_utf_8_are_errors() {
+        let not_utf_8 = "string is not valid UTF-8";
+        assert_eq!(de::<String>("#b(97 98)"), Ok("ab".into()));
+        assert_eq!(de::<String>("#b(195 169)"), Ok("é".into()), "a unibyte string may hold UTF-8");
+        assert_eq!(de::<String>("#b(97 233)"), Err(not_utf_8.into()));
+        assert_eq!(de::<String>("#r(97 233)"), Err(not_utf_8.into()));
+        assert_eq!(de::<PathBuf>("#b(233)"), Err(not_utf_8.into()));
+        assert_eq!(de::<char>("#b(233)"), Err(not_utf_8.into()));
+        assert_eq!(de::<char>("#r(233)"), Err(not_utf_8.into()));
+        assert_eq!(de::<Match>("(:path #r(47 233) :line-number 1)"), Err(format!("at :path: {not_utf_8}")));
+    }
+
+    #[test]
+    fn bytes_from_a_multibyte_string_with_raw_bytes_are_an_error() {
+        assert_eq!(
+            de::<Raw>("#r(97 233)"),
+            Err("multibyte string with raw bytes has no UTF-8 form; pass a unibyte string".into())
+        );
+    }
+
+    #[test]
+    fn a_quit_while_a_string_is_read_stays_pending() {
+        use super::DeError;
+        for text in ["#r(97 233)", "\"ab\""] {
+            let mut fake = Fake::new();
+            let value = fake.read(text);
+            let env = fake.env();
+            // The exit is there before the string functions are called; Emacs
+            // makes them do nothing then.
+            env.signal(env.intern("quit").unwrap(), env.intern("nil").unwrap());
+            assert!(matches!(from_lisp::<String>(&env, value), Err(DeError::Exit)));
+            assert!(env.string_bytes(value).is_err());
+            assert_eq!(fake.pending().as_deref(), Some("(quit . nil)"));
+        }
     }
 
     #[test]

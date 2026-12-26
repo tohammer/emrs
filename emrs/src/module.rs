@@ -204,7 +204,7 @@ fn attach(env: &Env, module: &Module, args: &[Value]) -> Result<Value, Fail> {
 }
 
 fn start(env: &Env, module: &Module, args: &[Value]) -> Result<Value, Fail> {
-    let name = env.string(args[0])?;
+    let name: String = from_lisp(env, args[0])?;
     let Some(service) = module.services.iter().find(|s| s.name == name) else {
         let message = format!("module {} has no service named \"{name}\"", module.name);
         return Err(Fail::Error(Error::with_kind(ErrorKind::Protocol, message)));

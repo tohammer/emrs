@@ -84,7 +84,7 @@ impl Env {
 
     pub(crate) fn symbol_name(&self, symbol: Value) -> Res<String> {
         let name = self.call("symbol-name", &[symbol])?;
-        self.string(name)
+        self.string_lossy(name)
     }
 
     pub(crate) fn make_i64(&self, n: i64) -> Res<Value> {
@@ -155,21 +155,31 @@ impl Env {
         self.checked(raw!(self.make_unibyte_string(bytes.as_ptr() as *const c_char, bytes.len() as isize)))
     }
 
-    /// UTF-8 contents of a Lisp string, as Emacs encodes them.
-    pub(crate) fn string_bytes(&self, value: Value) -> Res<Vec<u8>> {
+    /// Contents of a Lisp string: the bytes of a unibyte string, which may be
+    /// any, and the UTF-8 form of a multibyte string. `Ok(None)` for a
+    /// multibyte string with raw bytes, which has no such form. `value` must
+    /// be a string; for any other value the result is `Ok(None)` too.
+    pub(crate) fn string_bytes(&self, value: Value) -> Res<Option<Vec<u8>>> {
         let mut len: isize = 0;
         raw!(self.copy_string_contents(value.0, std::ptr::null_mut(), &mut len));
-        self.check()?;
+        if self.exit_pending() {
+            // Emacs signals `wrong-type-argument' for raw bytes. Anything
+            // else, a quit above all, stays pending.
+            let cleared = self.clear_signal_if(|symbol| self.is_symbol(symbol, "wrong-type-argument"));
+            return if cleared.is_some() { Ok(None) } else { Err(Exit) };
+        }
         let mut buf = vec![0u8; len as usize];
         raw!(self.copy_string_contents(value.0, buf.as_mut_ptr() as *mut c_char, &mut len));
         self.check()?;
         buf.truncate((len as usize).saturating_sub(1)); // drop the trailing NUL
-        Ok(buf)
+        Ok(Some(buf))
     }
 
-    pub(crate) fn string(&self, value: Value) -> Res<String> {
+    /// Text of a Lisp string for names and messages, with U+FFFD for what is
+    /// not UTF-8. Never use it for data: the result can name something else.
+    pub(crate) fn string_lossy(&self, value: Value) -> Res<String> {
         let bytes = self.string_bytes(value)?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Ok(bytes.map_or_else(|| "\u{FFFD}".to_string(), |bytes| String::from_utf8_lossy(&bytes).into_owned()))
     }
 
     pub(crate) fn vec_size(&self, vector: Value) -> Res<isize> {

@@ -57,4 +57,21 @@
       (emrs-test--wait (lambda () (= (length got) 2)))
       (should (equal (nreverse got) '("a" "b"))))))
 
+;;;; Data conversion
+
+(ert-deftest emrs-review-strings-that-are-not-utf-8-are-decode-errors ()
+  (emrs-test--with-instance (inst "probe" :ok)
+    (dolist (text (list "/tmp/\351" (string-to-multibyte "/tmp/\351")))
+      (should (equal (emrs-test--error (lambda () (emrs-call-sync inst (list :echo text) 5)))
+                     '(decode "at (:echo): string is not valid UTF-8" nil))))
+    (should (equal (emrs-call-sync inst (list :echo (encode-coding-string "é" 'utf-8)) 5) "é"))))
+
+(ert-deftest emrs-review-raw-bytes-in-a-multibyte-string-are-a-decode-error ()
+  (emrs-test--with-instance (inst "types" nil)
+    (should (equal (emrs-call-sync inst '(:bytes "\351") 5) "\351"))
+    (let ((err (emrs-test--error
+                (lambda () (emrs-call-sync inst (list :bytes (string-to-multibyte "\351")) 5)))))
+      (should (eq (car err) 'decode))
+      (should (string-match-p "raw bytes" (cadr err))))))
+
 ;;; emrs-rust-review-tests.el ends here

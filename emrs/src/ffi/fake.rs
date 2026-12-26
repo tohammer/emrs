@@ -3,7 +3,8 @@
 //! `Fake` owns a tiny Lisp heap and an `emacs_env` whose function pointers
 //! operate on it, so the serializer and deserializer run under `cargo test`
 //! without Emacs. `read` and `print` use Lisp syntax plus two extensions:
-//! `#b(1 2 255)` is a unibyte string and `#h(k v ...)` is a hash table.
+//! `#b(1 2 255)` is a unibyte string, `#r(97 233)` a multibyte string with raw
+//! bytes (every number above 127 is one), and `#h(k v ...)` a hash table.
 
 use super::env::{Env, Value};
 use super::sys::{self, emacs_env, emacs_value};
@@ -14,10 +15,15 @@ use std::os::raw::{c_char, c_int, c_void};
 #[derive(Clone, Debug, PartialEq)]
 enum Obj {
     Sym(String),
-    Int { neg: bool, mag: u128 },
+    Int {
+        neg: bool,
+        mag: u128,
+    },
     Float(f64),
     Str(String),
     Bytes(Vec<u8>),
+    /// Multibyte string with raw bytes, which has no UTF-8 encoding.
+    Raw(Vec<u8>),
     Cons(usize, usize),
     Vector(Vec<usize>),
     Hash(Vec<(usize, usize)>),
@@ -92,6 +98,10 @@ impl Heap {
             Obj::Bytes(bytes) => {
                 let parts: Vec<String> = bytes.iter().map(|b| b.to_string()).collect();
                 out.push_str(&format!("#b({})", parts.join(" ")));
+            }
+            Obj::Raw(bytes) => {
+                let parts: Vec<String> = bytes.iter().map(|b| b.to_string()).collect();
+                out.push_str(&format!("#r({})", parts.join(" ")));
             }
             Obj::Cons(..) => {
                 out.push('(');
@@ -204,15 +214,15 @@ impl Reader<'_> {
                 assert_eq!(self.chars.next(), Some('('), "fake reader: expected ( after #{kind}");
                 let (items, _) = self.items_until(')');
                 match kind {
-                    'b' => {
+                    'b' | 'r' => {
                         let bytes = items
                             .iter()
                             .map(|&i| match self.heap.objs[i] {
                                 Obj::Int { mag, .. } => mag as u8,
-                                _ => panic!("fake reader: #b takes integers"),
+                                _ => panic!("fake reader: #{kind} takes integers"),
                             })
                             .collect();
-                        self.heap.alloc(Obj::Bytes(bytes))
+                        self.heap.alloc(if kind == 'b' { Obj::Bytes(bytes) } else { Obj::Raw(bytes) })
                     }
                     'h' => {
                         let pairs = items.chunks(2).map(|kv| (kv[0], kv[1])).collect();
@@ -476,7 +486,7 @@ unsafe extern "C" fn type_of(env: *mut emacs_env, arg: emacs_value) -> emacs_val
         Obj::Sym(_) => "symbol",
         Obj::Int { .. } => "integer",
         Obj::Float(_) => "float",
-        Obj::Str(_) | Obj::Bytes(_) => "string",
+        Obj::Str(_) | Obj::Bytes(_) | Obj::Raw(_) => "string",
         Obj::Cons(..) => "cons",
         Obj::Vector(_) => "vector",
         Obj::Hash(_) => "hash-table",
@@ -544,6 +554,8 @@ unsafe extern "C" fn copy_string_contents(
     let bytes = match &h.objs[to_index(value)] {
         Obj::Str(s) => s.as_bytes().to_vec(),
         Obj::Bytes(b) => b.clone(),
+        // Emacs signals (wrong-type-argument unicode-string-p STRING), the
+        // same condition as for a value that is no string: `Obj::Raw` too.
         _ => {
             h.signal("wrong-type-argument", to_index(value));
             return false;
@@ -678,6 +690,7 @@ mod tests {
             "(:x 1 :y (2 3))",
             "[1 \"two\" three]",
             "#b(0 127 255)",
+            "#r(97 233)",
             "#h(\"a\" 1 \"b\" 2)",
         ] {
             let value = fake.read(text);
@@ -694,7 +707,7 @@ mod tests {
         let list = env.list(&[one, s]).unwrap();
         assert_eq!(env.type_name(list).unwrap(), "cons");
         assert_eq!(env.extract_i64(env.car(list).unwrap()).unwrap(), 1);
-        assert_eq!(env.string(env.car(env.cdr(list).unwrap()).unwrap()).unwrap(), "hé");
+        assert_eq!(env.string_lossy(env.car(env.cdr(list).unwrap()).unwrap()).unwrap(), "hé");
         let big = env.make_big(true, u64::MAX as u128 + 5).unwrap();
         assert_eq!(env.extract_big(big).unwrap(), Some((true, u64::MAX as u128 + 5)));
         assert_eq!(fake.print(list), "(1 \"hé\")");
