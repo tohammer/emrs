@@ -47,7 +47,8 @@ data `(KIND MESSAGE DATA)` on failure.
 - `TIMEOUT` is in seconds. On timeout the call is cancelled and kind
   `timeout` is signalled. Without it they wait until the answer arrives.
 - `C-g` cancels the call and quits. This also works in an emrs callback,
-  although quitting is inhibited there. In other code that inhibits quitting,
+  although quitting is inhibited there. A callback can also wrap the call in
+  `while-no-input` or `with-local-quit`. In other code that inhibits quitting,
   such as a timer or a process filter, wrap the call in `with-local-quit`.
 - They read only the module, so the filters of other processes do not run
   while they wait; timers do.

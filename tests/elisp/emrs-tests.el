@@ -616,6 +616,41 @@ As for a real module function, the quit acts right there if it can."
         (should (emrs-test--wait (lambda () (= 3 (length events)))))
         (should (equal (reverse events) '((:tick 0) (:tick 1) (:tick 2))))))))
 
+(ert-deftest emrs-test-quit-in-a-callback-that-allows-quitting ()
+  ;; When input arrives, Emacs sets `quit-flag' to the value of
+  ;; `throw-on-input', which `while-no-input' binds; for `C-g' it sets it to
+  ;; t.  The advice does that during a drain of the wait, where quitting is
+  ;; inhibited, so that the wait itself has to notice it.
+  (emrs-test--with-instance (inst "probe" :ok)
+    (dolist (case '(input quit))
+      (let* ((sync (lambda () (emrs-call-sync inst '(:slow 300) 5)))
+             (drains 0) (result nil) (after 'unset)
+             (interrupt (lambda (original max)
+                          (prog1 (funcall original max)
+                            (when (= 2 (cl-incf drains))
+                              (setq quit-flag (if (eq case 'input) throw-on-input t))))))
+             (callback (lambda (_reply _err)
+                         (advice-add 'emrs-test--emrs-drain :around interrupt)
+                         (unwind-protect
+                             (setq result
+                                   (if (eq case 'input)
+                                       (list (while-no-input (funcall sync)))
+                                     (condition-case nil
+                                         (let ((inhibit-quit nil)) (funcall sync))
+                                       (quit 'quit))))
+                           (advice-remove 'emrs-test--emrs-drain interrupt))
+                         (setq after quit-flag))))
+        (should (eq (emrs-test--quits
+                     (lambda ()
+                       (emrs-call inst '(:echo "outer") callback)
+                       (emrs-test--wait (lambda () (not (eq after 'unset))))
+                       'no-quit))
+                    'no-quit))
+        ;; `while-no-input' returns t when input arrives.
+        (should (equal result (if (eq case 'input) '(t) 'quit)))
+        (should (null after))
+        (should (= 0 (hash-table-count (emrs-instance-calls inst))))))))
+
 (ert-deftest emrs-test-inhibited-quit-stays-pending ()
   (emrs-test--with-instance (inst "probe" :ok)
     (let ((reply nil))

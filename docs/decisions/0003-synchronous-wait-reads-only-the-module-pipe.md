@@ -66,6 +66,12 @@ long as the fetches bring nothing for a wait, it puts the next one off by a
 tenth of the time without progress, at most 0.1 s, unless the last one was
 full.
 
+A quit is looked for on every turn. Where the caller allows quitting, also in a
+callback through `with-local-quit` or `while-no-input`, Emacs processes it as
+usual: a throw to `while-no-input` for input, otherwise one `quit`. Otherwise,
+in a callback, the wait signals `quit` and leaves `quit-flag` set for the code
+outside.
+
 ## Consequences
 
 - A timeout is exceeded by at most one drain of `emrs-drain-max` deliveries

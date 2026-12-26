@@ -372,9 +372,11 @@ it did, `accept-process-output' would keep reading for as long as the
 module refills its queue, and neither FINISHED-P nor the deadline would
 be checked until the module pauses.
 
-Quitting is possible while the pipe is read, and in the dispatch of other
-deliveries as `emrs--drain' describes.  A callback runs with quitting
-inhibited, so there a pending quit is looked for on every turn."
+Where the caller allows quitting, a quit acts while the pipe is read, in
+the dispatch of other deliveries as `emrs--drain' describes, and on every
+turn.  That may be a throw to `while-no-input' as well.  A callback runs
+with quitting inhibited; unless it allows quitting itself, a pending quit
+makes the wait signal `quit' and stays pending for the code outside."
   (let* ((may-quit (not inhibit-quit))
          (inhibit-quit t)
          (call (let ((inhibit-quit (not may-quit))) (funcall start)))
@@ -399,6 +401,8 @@ inhibited, so there a pending quit is looked for on every turn."
                      (setq fetched 'all)
                      (let ((inhibit-quit (not may-quit))) (emrs--drain m)))
                    (not (funcall finished-p)))
+            (let ((inhibit-quit (not may-quit)))
+              (emrs--quit-if-pending))
             (when (and quit-flag emrs--in-callback)
               (signal 'quit nil))
             (setq now (float-time))

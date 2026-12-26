@@ -83,9 +83,10 @@ Emacs.
   `inhibit-quit` bound, so a quit neither loses a delivery nor aborts a
   callback it was not meant for. The dispatch loop checks
   `quit-flag` between deliveries, stops, and lets a timer continue. A
-  synchronous wait allows quitting while it reads the pipe. Inside a callback
-  it looks at `quit-flag` on every turn and signals `quit` itself; the
-  dispatch loop then leaves the quit pending for the code outside.
+  synchronous wait looks at `quit-flag` on every turn. Where its caller allows
+  quitting, Emacs processes the quit, or the throw to `while-no-input`.
+  Otherwise, inside a callback, the wait signals `quit` itself; the dispatch
+  loop then leaves the quit pending for the code outside.
 - **Backpressure.** Each stream has a capacity. `send` blocks the producer
   once that many items are in flight, and an item stops counting when `drain`
   has converted it. Therefore nothing is fetched while a callback runs, and a
