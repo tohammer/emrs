@@ -42,6 +42,8 @@ struct Heap {
     pending: Option<(usize, usize)>,
     /// Signal this symbol in the funcall that many calls ahead (1: the next).
     signal_in: Option<(usize, &'static str)>,
+    /// Descriptor `open_channel` returns.
+    channel: c_int,
 }
 
 impl Heap {
@@ -290,7 +292,7 @@ pub(crate) struct Fake {
 
 impl Fake {
     pub(crate) fn new() -> Fake {
-        let mut heap = Box::new(Heap::default());
+        let mut heap = Box::new(Heap { channel: -1, ..Heap::default() });
         heap.sym("nil");
         heap.sym("t");
         let env = Box::new(emacs_env {
@@ -359,6 +361,12 @@ impl Fake {
     /// that arrives in the middle of a module function.
     pub(crate) fn signal_in(&mut self, calls: usize, symbol: &'static str) {
         self.heap.signal_in = Some((calls, symbol));
+    }
+
+    /// Make `open_channel` return `fd`.
+    #[cfg(unix)]
+    pub(crate) fn set_channel(&mut self, fd: c_int) {
+        self.heap.channel = fd;
     }
 
     /// True if `fset` gave `symbol` a function.
@@ -711,8 +719,8 @@ unsafe extern "C" fn make_big_integer(
     unsafe { to_value(heap(env).alloc(Obj::Int { neg: sign < 0 && mag != 0, mag })) }
 }
 
-unsafe extern "C" fn open_channel(_env: *mut emacs_env, _pipe: emacs_value) -> c_int {
-    -1
+unsafe extern "C" fn open_channel(env: *mut emacs_env, _pipe: emacs_value) -> c_int {
+    unsafe { heap(env).channel }
 }
 
 #[cfg(test)]

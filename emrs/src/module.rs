@@ -199,6 +199,7 @@ fn info(env: &Env, module: &Module, _: &[Value]) -> Result<Value, Fail> {
 
 fn attach(env: &Env, module: &Module, args: &[Value]) -> Result<Value, Fail> {
     let fd = env.open_channel(args[0])?;
+    unsafe { crt::prepare(fd) };
     replace_fd(&module.fd, fd);
     Ok(env.nil()?)
 }
@@ -658,5 +659,94 @@ mod tests {
         assert!(matches!(try_drain(&mut fake, &module), Err(Fail::Exit)));
         fake.env().clear_exit();
         assert_eq!(drained(&mut fake, &module), "([reply 1 1 (1)])");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod wake_tests {
+    use super::*;
+    use crate::ffi::fake::Fake;
+    use std::sync::atomic::AtomicUsize;
+
+    /// The read and the write end of a new pipe.
+    fn pipe() -> (c_int, c_int) {
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        (fds[0], fds[1])
+    }
+
+    /// A module attached to the write end `fd`, as `emrs.el` does it.
+    fn attached(fd: c_int) -> Module {
+        let module = Module {
+            name: "test",
+            version: "0",
+            core: Core::new("test", || {}),
+            fd: Arc::new(Mutex::new(-1)),
+            services: Vec::new(),
+        };
+        let mut fake = Fake::new();
+        fake.set_channel(fd);
+        let env = fake.env();
+        let process = env.nil().unwrap();
+        assert!(attach(&env, &module, &[process]).is_ok());
+        module
+    }
+
+    #[test]
+    fn a_wake_up_writes_one_byte() {
+        let (read, write) = pipe();
+        let module = attached(write);
+        wake(&module.fd);
+        replace_fd(&module.fd, -1);
+        let mut buffer = [0u8; 8];
+        let count = unsafe { libc::read(read, buffer.as_mut_ptr() as *mut c_void, buffer.len()) };
+        assert_eq!((count, buffer[0]), (1, b'!'), "one byte, then the end of the pipe");
+        unsafe { libc::close(read) };
+    }
+
+    #[test]
+    fn subprocesses_do_not_inherit_the_wake_up_descriptor() {
+        let (read, write) = pipe();
+        let module = attached(write);
+        let flags = unsafe { libc::fcntl(write, libc::F_GETFD) };
+        assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+        replace_fd(&module.fd, -1);
+        unsafe { libc::close(read) };
+    }
+
+    #[test]
+    fn a_wake_up_on_a_closed_pipe_raises_no_sigpipe() {
+        static SIGNALS: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn count(_: c_int) {
+            SIGNALS.fetch_add(1, Ordering::SeqCst);
+        }
+        fn blocked_or_pending() -> (c_int, c_int) {
+            unsafe {
+                let mut blocked: libc::sigset_t = std::mem::zeroed();
+                let mut pending: libc::sigset_t = std::mem::zeroed();
+                libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut blocked);
+                libc::sigpending(&mut pending);
+                (libc::sigismember(&blocked, libc::SIGPIPE), libc::sigismember(&pending, libc::SIGPIPE))
+            }
+        }
+        let (read, write) = pipe();
+        let module = attached(write);
+        unsafe { libc::close(read) };
+        let previous = unsafe { libc::signal(libc::SIGPIPE, count as extern "C" fn(c_int) as libc::sighandler_t) };
+        wake(&module.fd);
+        let after = blocked_or_pending();
+        let signals = SIGNALS.load(Ordering::SeqCst);
+        // The handler is in place: a plain write does raise the signal.
+        let (read, plain) = pipe();
+        unsafe {
+            libc::close(read);
+            libc::write(plain, b"!".as_ptr() as *const c_void, 1);
+            libc::close(plain);
+            libc::signal(libc::SIGPIPE, previous);
+        }
+        assert_eq!(SIGNALS.load(Ordering::SeqCst), signals + 1);
+        assert_eq!(signals, 0);
+        assert_eq!(after, (0, 0), "the signal is neither left blocked nor pending");
+        replace_fd(&module.fd, -1);
     }
 }
