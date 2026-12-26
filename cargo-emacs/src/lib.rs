@@ -130,10 +130,15 @@ pub fn target_from_args(options: &[String]) -> Option<String> {
 }
 
 /// The platform a library was built for, from its directory `<target-dir>/<triple>/<profile>/`. None for a library in
-/// `<target-dir>/<profile>/`, which Cargo builds for the host, or for a triple without a platform name.
-pub fn platform_of_library(library: &Path) -> Option<&'static str> {
-    let triple = library.parent()?.parent()?.file_name()?.to_str()?;
-    platform_from_triple(triple).ok()
+/// `<target-dir>/<profile>/`, which Cargo builds for the host. An error if any other directory has no platform name: the
+/// library may be for another system.
+pub fn platform_of_library(library: &Path, target_dir: &Path) -> Result<Option<&'static str>, String> {
+    let directory = library.parent().and_then(Path::parent);
+    if directory == Some(target_dir) {
+        return Ok(None);
+    }
+    let triple = directory.and_then(Path::file_name).unwrap_or_default().to_string_lossy();
+    platform_from_triple(&triple).map(Some)
 }
 
 /// The host triple in the output of `rustc -vV`.
@@ -458,11 +463,13 @@ mod tests {
 
     #[test]
     fn platform_of_library_reads_the_triple_directory() {
-        let lib = |p: &str| platform_of_library(Path::new(p));
-        assert_eq!(lib("/w/target/aarch64-apple-darwin/release/libx.dylib"), Some("macos-aarch64"));
-        assert_eq!(lib("/w/target/x86_64-unknown-linux-gnu/dist/libx.so"), Some("linux-x86_64"));
-        assert_eq!(lib("/w/target/release/libx.so"), None);
-        assert_eq!(lib("/w/target/riscv64gc-unknown-linux-gnu/release/libx.so"), None);
+        let lib = |p: &str| platform_of_library(Path::new(p), Path::new("/w/target"));
+        assert_eq!(lib("/w/target/aarch64-apple-darwin/release/libx.dylib"), Ok(Some("macos-aarch64")));
+        assert_eq!(lib("/w/target/x86_64-unknown-linux-gnu/dist/libx.so"), Ok(Some("linux-x86_64")));
+        assert_eq!(lib("/w/target/release/libx.so"), Ok(None));
+        assert!(lib("/w/target/riscv64gc-unknown-linux-gnu/release/libx.so").unwrap_err().contains("riscv64gc"));
+        // Not below the target directory: nothing says that it was built for the host.
+        assert!(lib("/other/release/libx.so").is_err());
     }
 
     #[test]

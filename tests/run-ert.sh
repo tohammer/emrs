@@ -4,9 +4,14 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
-cargo run -q -p cargo-emacs -- build -p emrs-test-module
+# --dir: CARGO_TARGET_DIR would move the default install directory.
+cargo run -q -p cargo-emacs -- build --dir "$root/target/emacs" -p emrs-test-module
+set -- -l "$root/tests/elisp/emrs-tests.el" \
+    -l "$root/tests/elisp/emrs-install-tests.el"
+if [ -f "$root/tests/elisp/emrs-rust-review-tests.el" ]; then
+    set -- "$@" -l "$root/tests/elisp/emrs-rust-review-tests.el"
+fi
 exec "${EMACS:-emacs}" --batch --module-assertions \
     -L "$root/elisp" -L "$root/target/emacs" \
-    -l "$root/tests/elisp/emrs-tests.el" \
-    -l "$root/tests/elisp/emrs-install-tests.el" \
+    "$@" \
     -f ert-run-tests-batch-and-exit

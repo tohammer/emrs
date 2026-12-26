@@ -173,6 +173,11 @@ jobs:
           if [ -n "$PACKAGE" ]; then
             args+=(-p "$PACKAGE")
           fi
+          # Every platform builds the dependencies of the repository's Cargo.lock.
+          workspace=$(cargo locate-project --workspace --message-format plain)
+          if [ -f "$(dirname "${workspace//\\//}")/Cargo.lock" ]; then
+            args+=(--locked)
+          fi
           cargo emacs package "${args[@]}"
           count=$(find "$RUNNER_TEMP/dist" -type f | wc -l | tr -d " ")
           if [ "$count" -ne 1 ]; then
@@ -294,16 +299,20 @@ jobs:
           cat SHA256SUMS
           # A release made here stays a draft until its files are uploaded, so
           # nobody sees it without them; one the author made is left as it is.
-          created=false
-          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            flags=(--draft --verify-tag --title "$TAG" --notes "")
+          # The mark in the notes tells them apart when a failed job is rerun.
+          mark='<!-- emrs module-release: published when the files are uploaded -->'
+          # An error of gh ends the job here; it must not count as "no release".
+          releases=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName)
+          if ! jq -e --arg t "$TAG" 'any(.[]; .tagName == $t)' <<<"$releases" >/dev/null; then
+            flags=(--draft --verify-tag --title "$TAG" --notes "$mark")
             if [[ "$TAG" == *-* ]]; then
               flags+=(--prerelease)
             fi
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${flags[@]}"
-            created=true
           fi
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber -- *
-          if [ "$created" = true ]; then
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+          release=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,body)
+          if jq -e --arg m "$mark" '.isDraft and ((.body // "") | contains($m))' <<<"$release" >/dev/null; then
+            notes=$(jq -r --arg m "$mark" '.body | split($m) | join("")' <<<"$release")
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --notes "$notes"
           fi

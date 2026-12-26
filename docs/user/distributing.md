@@ -20,7 +20,10 @@ One version string names a release: the `version` in the module's
 and its `;; Version:` header should match.
 
 1. Before a release, set the version to the release number, for example
-   `1.3.0`, in `Cargo.toml` and in the package's Elisp.
+   `1.3.0`, in `Cargo.toml` and in the package's Elisp. If the repository
+   has a `Cargo.lock`, commit it with the new version too (`cargo check`
+   updates it): the workflow builds with `--locked` and fails if it is out
+   of date.
 2. Tag the commit `v1.3.0` and push the tag.
 3. After the release, set both to the next version with the suffix
    `-snapshot`, for example `1.4.0-snapshot`.
@@ -61,8 +64,9 @@ The workflow builds every platform, loads each file in Emacs with
 `--module-assertions`, checks that the module reports its name and version,
 and uploads the files and `SHA256SUMS` to the release. A missing release is
 created as a draft, filled and then published, as a prerelease if the
-version contains `-`. A release you created beforehand, draft or not, is
-kept as it is. A run started by hand builds and tests without publishing.
+version contains `-`. If the publish job fails, rerun it: it replaces the
+files and publishes its draft, which it knows by a comment in the notes. A
+release you created beforehand, draft or not, is kept as it is. A run started by hand builds and tests without publishing.
 
 Only the publish job gets the write token; the build and test jobs run with
 read access.
@@ -120,7 +124,10 @@ A `rust-toolchain.toml` in the module's repository overrides the input
    could answer there, and the question would hang the daemon's startup.
 
 If none works, the error says what was tried. A loaded module that reports
-another version than the registered one gives a warning.
+another version than the registered one gives a warning. If the file exists
+but does not load, for example because glibc is older than 2.28, build the
+module instead with `C-u M-x emrs-install-module`; this needs the package's
+checkout.
 
 ## Release layout
 
@@ -183,7 +190,7 @@ Inputs of `module-release.yml`:
 | Key | Description |
 |---|---|
 | `:version` | Required. The crate version; between releases `X.Y.Z-snapshot` |
-| `:url` | Base URL of the releases, `https://` or `file:`; the files of a version are at `<url>/v<version>/`. Without it nothing is downloaded |
+| `:url` | Base URL of the releases, `https://` or `file:`; the files of a version are at `<url>/v<version>/`. A redirect from `https://` to `http://` fails the download. Without it nothing is downloaded |
 | `:source` | A file of the package; the nearest directory above it with a `Cargo.toml` is the checkout to build from |
 | `:package` | The Cargo package to build, in a workspace with several |
 
