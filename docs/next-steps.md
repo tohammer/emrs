@@ -5,8 +5,8 @@ architecture.md or an ADR.
 
 ## Next
 
-Nothing scheduled. Pick the next item from `docs/backlog.md`. Quarry's
-switch to `emrs-install.el` is in quarry's backlog ("Distribution").
+Nothing scheduled. Pick the next item from `docs/backlog.md`. emrs-dirdiff
+and quarry both load their modules through `emrs-install.el`.
 
 ## Watch out for
 
