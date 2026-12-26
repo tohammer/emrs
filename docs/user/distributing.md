@@ -61,8 +61,9 @@ The workflow builds every platform, loads each file in Emacs with
 `--module-assertions`, checks that the module reports its name and version,
 and uploads the files and `SHA256SUMS` to the release. A missing release is
 created as a draft, filled and then published, as a prerelease if the
-version contains `-`. A release you created beforehand, draft or not, is
-kept as it is. A run started by hand builds and tests without publishing.
+version contains `-`. If the publish job fails, rerun it: it replaces the
+files and publishes its draft, which it knows by a comment in the notes. A
+release you created beforehand, draft or not, is kept as it is. A run started by hand builds and tests without publishing.
 
 Only the publish job gets the write token; the build and test jobs run with
 read access.

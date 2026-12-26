@@ -194,7 +194,9 @@ Jobs:
    `v<version>`, no notes, as a draft, and as a prerelease if the version
    contains `-`), uploads the assets and `SHA256SUMS` with
    `gh release upload --clobber`, and publishes a release it created only
-   after the upload. A release the author created beforehand,
+   after the upload. The draft carries a mark in its notes, an HTML comment
+   that is removed when it is published, so that rerunning a failed job
+   publishes it as well. A release the author created beforehand,
    with notes or as a draft, is kept and gets the files.
 
 Actions of GitHub (`actions/*`) are pinned to a major version, all others to
@@ -241,7 +243,8 @@ is uploaded unless all builds and tests passed:
 | A Linux library needs glibc newer than 2.28 | `build` fails and names the symbol version found |
 | `cargo metadata` fails in a test job | `test` fails with Cargo's error |
 | Smoke test or `test-command` fails | `test` fails; `publish` does not run |
-| Uploading fails part way | `publish` fails; rerunning the job replaces the files (`--clobber`) |
+| Uploading fails part way | `publish` fails; rerunning the job replaces the files (`--clobber`) and publishes the draft if the workflow made it |
+| `gh` cannot tell whether the release exists | `publish` fails before it changes anything; it does not create a second release |
 
 ## Testing
 
