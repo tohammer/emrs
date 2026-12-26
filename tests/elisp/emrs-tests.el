@@ -520,6 +520,374 @@ SPEC is (VAR SERVICE ARGS &rest KEYS) as for `emrs-start'."
                       'stopped))
         (cancel-timer timer)))))
 
+;;;; Pending quits
+
+;; Real `C-g' and `while-no-input' set `quit-flag'; Emacs then quits at the
+;; next point where quitting is allowed, which `(signal 'quit nil)' at a
+;; chosen place does not show.
+
+(defun emrs-test--quits (function)
+  "Call FUNCTION with quitting allowed and return its value.
+Return `quit' if a quit ended it.  A pending quit never leaves this function."
+  (let ((inhibit-quit t))
+    (prog1 (condition-case nil
+               (let ((inhibit-quit nil))
+                 (prog1 (funcall function)
+                   (eval '(ignore nil) t)))
+             (quit 'quit))
+      (setq quit-flag nil))))
+
+(defmacro emrs-test--with-quit-after (function &rest body)
+  "Run BODY while a quit is pending whenever the module function FUNCTION returns.
+As for a real module function, the quit acts right there if it can."
+  (declare (indent 1))
+  `(let ((leave-quit (lambda (original &rest args)
+                       (prog1 (let ((inhibit-quit t)) (apply original args))
+                         (setq quit-flag t)
+                         (eval '(ignore nil) t)))))
+     (advice-add ,function :around leave-quit)
+     (unwind-protect (progn ,@body)
+       (advice-remove ,function leave-quit))))
+
+(ert-deftest emrs-test-pending-quit-during-drain-loses-no-delivery ()
+  (emrs-test--with-instance (inst "probe" :ok)
+    (dolist (flag '(t input))
+      (let ((items nil) (ends nil) (quits 0))
+        (emrs-call-stream inst '(:count :n 3000 :capacity 8)
+                          :on-batch (lambda (batch) (setq items (append items batch)))
+                          :on-end (lambda (status err) (push (list status err) ends)))
+        (dotimes (_ 30)
+          (let* ((drains 0)
+                 (quit-later (lambda (original max)
+                               (prog1 (funcall original max)
+                                 (when (= 2 (cl-incf drains)) (setq quit-flag flag)))))
+                 (result (emrs-test--quits
+                          (lambda ()
+                            (advice-add 'emrs-test--emrs-drain :around quit-later)
+                            (unwind-protect
+                                (catch 'input
+                                  (let ((throw-on-input 'input))
+                                    (emrs-call-sync inst '(:slow 5) 5)
+                                    (eval '(ignore nil) t)
+                                    'finished))
+                              (advice-remove 'emrs-test--emrs-drain quit-later))))))
+            (unless (eq result 'finished) (cl-incf quits))))
+        (should (> quits 0))
+        (should (emrs-test--wait (lambda () ends) 20))
+        (should (equal ends '((done nil))))
+        (should (equal items (number-sequence 0 2999)))))
+    (should (= 0 (hash-table-count (emrs-instance-calls inst))))))
+
+(ert-deftest emrs-test-pending-quit-does-not-abort-another-callback ()
+  (let ((begun nil) (finished nil))
+    (emrs-test--with-instance (inst "probe" :ok
+                                    :on-event (lambda (_i event)
+                                                (push event begun)
+                                                (when (equal event '(:tick 1)) (setq quit-flag t))
+                                                (ignore event)
+                                                (push event finished)))
+      (should (eq (emrs-test--quits (lambda () (emrs-call-sync inst '(:emit 4) 5))) 'quit))
+      (should (= 0 (hash-table-count (emrs-instance-calls inst))))
+      (should (emrs-test--wait (lambda () (= 4 (length finished)))))
+      (should (equal (reverse begun) '((:tick 0) (:tick 1) (:tick 2) (:tick 3))))
+      (should (equal finished begun)))))
+
+(ert-deftest emrs-test-quit-in-a-call-made-by-a-filter-callback ()
+  (let ((events nil) (quit nil) (elapsed nil))
+    (emrs-test--with-instance (inst "probe" :ok
+                                    :on-event (lambda (_i event) (push event events)))
+      (emrs-test--with-instance (slow "probe" :ok)
+        (emrs-call inst '(:echo "outer")
+                   (lambda (_reply _err)
+                     (let ((start (float-time)))
+                       (condition-case nil
+                           (emrs-call-sync slow '(:slow 3000))
+                         (quit (setq quit t elapsed (- (float-time) start))
+                               (signal 'quit nil))))))
+        (emrs-send inst '(:emit 3))
+        (let ((timer (run-at-time 0.2 nil (lambda () (setq quit-flag t)))))
+          (unwind-protect
+              ;; The callback ends early and the quit still reaches this code.
+              (should (eq (emrs-test--quits (lambda () (emrs-test--wait #'ignore 6))) 'quit))
+            (cancel-timer timer)))
+        (should quit)
+        (should (< elapsed 1.0))
+        (should (= 0 (hash-table-count (emrs-instance-calls slow))))
+        (should (emrs-test--wait (lambda () (= 3 (length events)))))
+        (should (equal (reverse events) '((:tick 0) (:tick 1) (:tick 2))))))))
+
+(ert-deftest emrs-test-inhibited-quit-stays-pending ()
+  (emrs-test--with-instance (inst "probe" :ok)
+    (let ((reply nil))
+      (should (eq (emrs-test--quits
+                   (lambda ()
+                     (let ((inhibit-quit t))
+                       (setq quit-flag t)
+                       (setq reply (emrs-call-sync inst '(:slow 50) 5)))))
+                  'quit))
+      (should (equal reply 50)))))
+
+(ert-deftest emrs-test-pending-quit-after-send-cancels-the-request ()
+  (let ((events nil) (ends nil))
+    (emrs-test--with-instance (inst "probe" :ok :on-event (lambda (_i e) (push e events)))
+      (emrs-test--with-quit-after 'emrs-test--emrs-send
+        (should (eq (emrs-test--quits
+                     (lambda ()
+                       (emrs-call-stream inst '(:endless)
+                                         :on-end (lambda (&rest args) (push args ends)))))
+                    'quit)))
+      (should (= 0 (hash-table-count (emrs-instance-calls inst))))
+      (should (emrs-test--wait (lambda () (member '(:producer-stopped) events))))
+      (should-not ends))))
+
+(ert-deftest emrs-test-pending-quit-after-start-keeps-the-instance ()
+  (let ((inst nil) (exits nil))
+    (emrs-test--with-quit-after 'emrs-test--emrs-start
+      (should (eq (emrs-test--quits
+                   (lambda ()
+                     (setq inst (emrs-start 'emrs-test "probe" :ok
+                                            :on-exit (lambda (_i status _e) (push status exits))))))
+                  'quit)))
+    (should inst)
+    (emrs-stop inst)
+    (should (emrs-test--wait (lambda () exits)))
+    (should (equal exits '(stopped)))))
+
+(ert-deftest emrs-test-pending-quit-during-cancel-and-stop ()
+  (let* ((ends nil) (exits nil)
+         (inst (emrs-start 'emrs-test "probe" :ok
+                           :on-exit (lambda (_i status _e) (push status exits)))))
+    (let ((call (emrs-call-stream inst '(:endless)
+                                  :on-end (lambda (status _err) (push status ends)))))
+      (emrs-test--with-quit-after 'emrs-test--emrs-cancel
+        (should (eq (emrs-test--quits (lambda () (emrs-cancel call))) 'quit)))
+      (should (equal ends '(cancelled)))
+      ;; A quit just before the module is told to stop.
+      (let ((quit-first (lambda (&rest _) (setq quit-flag t) (eval '(ignore nil) t))))
+        (advice-add 'emrs-test--emrs-stop :before quit-first)
+        (unwind-protect
+            (should (eq (emrs-test--quits (lambda () (emrs-stop inst))) 'quit))
+          (advice-remove 'emrs-test--emrs-stop quit-first)))
+      (should (emrs-test--wait (lambda () exits)))
+      (should (equal exits '(stopped))))))
+
+;;;; Waits inside waits
+
+(ert-deftest emrs-test-timer-that-waits-during-call-sync-gets-its-answers ()
+  (emrs-test--with-instance (outer "probe" :ok)
+    (emrs-test--with-instance (inner "probe" :ok)
+      (let* ((replies nil) (items nil) (elapsed nil)
+             (work (lambda ()
+                     (let ((start (float-time)) (end nil))
+                       (dotimes (i 3)
+                         (emrs-call inner (list :echo (number-to-string i))
+                                    (lambda (reply _err) (push reply replies)))
+                         (emrs-test--wait (lambda () (= (length replies) (1+ i))) 2))
+                       (emrs-call-stream inner '(:count :n 200 :capacity 8)
+                                         :on-batch (lambda (batch) (setq items (append items batch)))
+                                         :on-end (lambda (status _err) (setq end status)))
+                       (emrs-test--wait (lambda () end) 2)
+                       (setq elapsed (- (float-time) start)))))
+             (timer (run-at-time 0.05 nil work)))
+        (unwind-protect
+            (should (= (emrs-call-sync outer '(:slow 300) 20) 300))
+          (cancel-timer timer))
+        (should (equal replies '("2" "1" "0")))
+        (should (equal items (number-sequence 0 199)))
+        (should (< elapsed 1.5))))))
+
+(ert-deftest emrs-test-sentinel-that-waits-during-call-sync-gets-its-answer ()
+  (emrs-test--with-instance (outer "probe" :ok)
+    (emrs-test--with-instance (inner "probe" :ok)
+      (let* ((reply nil) (in-time nil)
+             (process (make-process
+                       :name "emrs-test-exits" :noquery t :connection-type 'pipe
+                       :command '("sh" "-c" "sleep 0.1")
+                       :sentinel (lambda (&rest _)
+                                   (emrs-call inner '(:echo "s") (lambda (r _e) (setq reply r)))
+                                   (setq in-time (emrs-test--wait (lambda () reply) 2))))))
+        (unwind-protect
+            (progn
+              (should (= (emrs-call-sync outer '(:slow 500) 20) 500))
+              (should (emrs-test--wait (lambda () reply)))
+              (should (equal in-time "s")))
+          (delete-process process))))))
+
+(ert-deftest emrs-test-timer-that-calls-sync-during-a-callback-that-waits ()
+  ;; The wait of the timer fetches the answer of the wait it interrupted.
+  (emrs-test--with-instance (a "probe" :ok)
+    (emrs-test--with-instance (b "probe" :ok)
+      (let ((first nil) (second nil) (timer nil))
+        (emrs-call a '(:echo "outer")
+                   (lambda (_reply _err)
+                     (setq timer (run-at-time
+                                  0.05 nil (lambda () (setq second (emrs-call-sync b '(:slow 400) 5)))))
+                     (setq first (emrs-call-sync a '(:slow 200) 5))))
+        (unwind-protect
+            (should (emrs-test--wait (lambda () first)))
+          (cancel-timer timer))
+        (should (= first 200))
+        (should (= second 400))))))
+
+(defun emrs-test--pending-items (inst)
+  "Return the number of stream items fetched for the module of INST but not dispatched."
+  (cl-loop for delivery in (emrs--module-pending (emrs-instance-module inst))
+           when (eq (aref delivery 0) 'items)
+           sum (length (aref delivery 3))))
+
+(defun emrs-test--pending-after (wait)
+  "Return the most items pending after a callback called WAIT during a stream.
+The stream has capacity 8 and a fast producer."
+  (emrs-test--with-instance (inst "probe" :ok)
+    (let* ((pending nil) (items nil) call)
+      (setq call (emrs-call-stream inst '(:count :n 100000000 :capacity 8)
+                                   :on-batch (lambda (batch)
+                                               (unless pending
+                                                 (funcall wait)
+                                                 (setq pending (emrs-test--pending-items inst)))
+                                               (setq items (nconc batch items)))))
+      (should (emrs-test--wait (lambda () (and pending (> (length items) (+ pending 100)))) 20))
+      (emrs-cancel call)
+      (should (equal (sort items #'<) (number-sequence 0 (1- (length items)))))
+      pending)))
+
+(ert-deftest emrs-test-backpressure-holds-while-a-callback-waits ()
+  (should (< (emrs-test--pending-after (lambda () (emrs-test--wait #'ignore 0.5))) 100))
+  (emrs-test--with-instance (slow "probe" :ok)
+    (should (< (emrs-test--pending-after (lambda () (emrs-call-sync slow '(:slow 500) 5))) 2000))))
+
+(ert-deftest emrs-test-call-sync-in-another-thread ()
+  (skip-unless (featurep 'threads))
+  (emrs-test--with-instance (inst "probe" :ok)
+    (let* ((result nil)
+           (thread (make-thread
+                    (lambda ()
+                      (setq result (condition-case err
+                                       (list (emrs-call-sync inst '(:slow 100) 5)
+                                             (emrs-call-stream-sync inst '(:count :n 100 :capacity 8) 5))
+                                     (error err)))))))
+      (should (emrs-test--wait (lambda () result) 10))
+      (thread-join thread)
+      (should (equal result (list 100 (number-sequence 0 99)))))))
+
+(ert-deftest emrs-test-call-sync-in-a-thread-that-a-callback-waits-for ()
+  (skip-unless (featurep 'threads))
+  (let ((result nil) (seen 'none))
+    (emrs-test--with-instance (inst "probe" :ok
+                                    :on-event (lambda (_i _event)
+                                                (setq seen (emrs-test--wait (lambda () result) 2))))
+      (let ((thread (make-thread (lambda ()
+                                   (emrs-send inst '(:slow 50))
+                                   (setq result (emrs-call-sync inst '(:emit 1) 5)))))
+            (start nil))
+        ;; The thread keeps the global lock from here until it waits.
+        (while (= 0 (hash-table-count (emrs-instance-calls inst)))
+          (thread-yield))
+        ;; Without giving the thread a chance to run, let the event and the
+        ;; reply queue up, so that this thread fetches both at once.
+        (setq start (float-time))
+        (while (< (- (float-time) start) 0.2))
+        (emrs--drain (emrs-instance-module inst))
+        (should (emrs-test--wait (lambda () (not (eq seen 'none)))))
+        (thread-join thread)
+        (should (equal seen 1))))))
+
+;;;; Log buffer
+
+(ert-deftest emrs-test-read-only-log-buffer-breaks-nothing ()
+  (let ((events nil) (warning-minimum-log-level :emergency))
+    (emrs-test--with-instance (inst "probe" :ok
+                                    :on-event (lambda (_i event)
+                                                (when (equal event '(:tick 0)) (error "Boom read-only"))
+                                                (push event events)))
+      (with-current-buffer (get-buffer-create "*emrs-log*") (setq buffer-read-only t))
+      (unwind-protect
+          (progn
+            (should (equal (emrs-test--error (lambda () (emrs-call-sync inst '(:bad-event) 5))) nil))
+            (should (= (emrs-call-sync inst '(:emit 2) 5) 2))
+            (should (equal events '((:tick 1))))
+            (should (with-current-buffer "*emrs-log*"
+                      (save-excursion (goto-char (point-min))
+                                      (search-forward "Boom read-only" nil t))))
+            ;; A buffer that refuses the text altogether.
+            (with-current-buffer "*emrs-log*"
+              (add-hook 'before-change-functions (lambda (&rest _) (error "No")) nil t))
+            (should (= (emrs-call-sync inst '(:emit 2) 5) 2))
+            (should (equal events '((:tick 1) (:tick 1)))))
+        (kill-buffer "*emrs-log*")))))
+
+;;;; Several modules
+
+(defun emrs-test--define-lisp-module (name protocol version)
+  "Define the module NAME (a symbol) in Lisp, as built with emrs VERSION.
+It speaks PROTOCOL and hosts a service that answers with its request."
+  (let* ((pipe nil) (queue nil) (ids 0)
+         (wake (lambda ()
+                 (run-at-time 0 nil (lambda () (funcall (process-filter pipe) pipe "x")))))
+         (define (lambda (op function)
+                   (defalias (intern (format "%s--emrs-%s" name op)) function))))
+    (funcall define 'info (lambda () (list :protocol protocol :emrs version
+                                           :module (symbol-name name) :services '("echo"))))
+    (funcall define 'attach (lambda (process) (setq pipe process) nil))
+    (funcall define 'start (lambda (_service _args) (cl-incf ids)))
+    (funcall define 'send (lambda (id request call _mode)
+                            (setq queue (append queue (list (vector 'reply id call request))))
+                            (funcall wake)))
+    (funcall define 'cancel #'ignore)
+    (funcall define 'stop (lambda (id)
+                            (setq queue (append queue (list (vector 'state id nil '(stopped)))))
+                            (funcall wake)))
+    (funcall define 'drain (lambda (max) (prog1 (take max queue) (setq queue (nthcdr max queue)))))
+    (funcall define 'shutdown (lambda (_timeout) t))
+    (provide (intern (format "%s-module" name)))))
+
+(ert-deftest emrs-test-modules-of-different-versions-coexist ()
+  (let ((emrs--modules (copy-hash-table emrs--modules)))
+    (emrs-test--define-lisp-module 'emrs-older 1 "0.0.1")
+    (emrs-test--define-lisp-module 'emrs-newer 99 "9.0.0")
+    (let* ((exits nil) (events nil) (replies nil)
+           (other (emrs-start 'emrs-older "echo" nil
+                              :on-exit (lambda (_i status _e) (push status exits)))))
+      (emrs-test--with-instance (inst "probe" :ok :on-event (lambda (_i e) (push e events)))
+        (should-not (equal (plist-get (emrs-module-info 'emrs-older) :emrs)
+                           (plist-get (emrs-module-info 'emrs-test) :emrs)))
+        ;; The module with an unknown protocol is refused; the others go on.
+        (should (eq (car (emrs-test--error (lambda () (emrs-start 'emrs-newer "echo" nil))))
+                    'protocol))
+        ;; Instance and call ids of the two modules overlap.
+        (dotimes (i 5)
+          (emrs-call other (list 'older i) (lambda (reply _e) (push reply replies)))
+          (emrs-call inst (list :echo (format "real %d" i)) (lambda (reply _e) (push reply replies))))
+        (should (equal (emrs-call-sync inst '(:emit 2) 5) 2))
+        (should (equal (emrs-call-sync other 'direct 5) 'direct))
+        (should (emrs-test--wait (lambda () (= 10 (length replies)))))
+        (should (equal (cl-remove-if-not #'consp (reverse replies))
+                       (mapcar (lambda (i) (list 'older i)) (number-sequence 0 4))))
+        (should (equal (cl-remove-if-not #'stringp (reverse replies))
+                       (mapcar (lambda (i) (format "real %d" i)) (number-sequence 0 4))))
+        (should (equal events '((:tick 1) (:tick 0))))
+        (emrs-stop other)
+        (should (emrs-test--wait (lambda () exits)))
+        (should (equal exits '(stopped)))
+        (should (equal (emrs-call-sync inst '(:echo "alive") 5) "alive"))))))
+
+(ert-deftest emrs-test-shutdown-timeout-covers-all-modules ()
+  (let ((emrs--modules (make-hash-table :test 'eq))
+        (emrs-shutdown-timeout 0.4)
+        (asked nil))
+    (dolist (name '(emrs-slow-a emrs-slow-b emrs-slow-c))
+      (puthash name (emrs--make-module :name name) emrs--modules)
+      (defalias (intern (format "%s--emrs-shutdown" name))
+        (lambda (timeout)
+          (cl-pushnew name asked)
+          ;; Like a module whose service never stops.
+          (sleep-for timeout)
+          nil)))
+    (let ((start (float-time)))
+      (emrs--shutdown)
+      (should (< 0.35 (- (float-time) start) 0.7)))
+    (should (= 3 (length asked)))))
+
 ;;;; Lifecycle
 
 (ert-deftest emrs-test-stop ()

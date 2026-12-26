@@ -46,13 +46,17 @@ data `(KIND MESSAGE DATA)` on failure.
 
 - `TIMEOUT` is in seconds. On timeout the call is cancelled and kind
   `timeout` is signalled. Without it they wait until the answer arrives.
-- `C-g` cancels the call and quits.
+- `C-g` cancels the call and quits. This also works in an emrs callback,
+  although quitting is inhibited there. In other code that inhibits quitting,
+  such as a timer or a process filter, wrap the call in `with-local-quit`.
 - They read only the module, so the filters of other processes do not run
   while they wait; timers do.
 - Other deliveries of the same module are dispatched while they wait, so
   event handlers and other callbacks may run. Inside an emrs callback, only
   the call's own answer is dispatched; everything else waits, in order,
-  until that callback returns.
+  until that callback returns. A timer that runs meanwhile must therefore
+  wait with these functions too, not with `accept-process-output`.
+- They work in any Lisp thread. The callbacks may run in another one.
 - `emrs-call-stream-sync` signals the stream's error when it fails and kind
   `cancelled` when the service cancels it; the items received until then
   are dropped.
@@ -71,6 +75,11 @@ An error plist is `(:kind KIND :message MESSAGE :data DATA)`. An error
 signalled in a callback is written to `*emrs-log*` and shown as a warning;
 the other deliveries still run.
 
+Callbacks run with quitting inhibited, as process filters do: `C-g` does not
+abort them halfway and takes effect after the current one. Use
+`with-local-quit` in a callback that runs long. While a callback runs, no
+deliveries are fetched, so services that send streams wait.
+
 ## Instance states
 
 ```text
@@ -86,7 +95,8 @@ starting ──start ok──► running ──emrs-stop / ctx.stop()──► s
 - `stopped`, `failed`: open calls end with that kind, then `on-exit` runs.
 - There is no automatic restart; restart from `on-exit` if needed.
 - At Emacs exit, all instances are stopped; Emacs waits up to
-  `emrs-shutdown-timeout` for their `stop` to finish.
+  `emrs-shutdown-timeout`, for all modules together, for their `stop` to
+  finish.
 
 ## User options
 
@@ -95,7 +105,7 @@ Group `emrs`.
 | Option | Default | Description |
 |---|---|---|
 | `emrs-drain-max` | `512` | Deliveries converted to Lisp at a time; lower keeps Emacs more responsive under load |
-| `emrs-shutdown-timeout` | `0.5` | Seconds to wait at Emacs exit for services to stop |
+| `emrs-shutdown-timeout` | `0.5` | Seconds to wait at Emacs exit for the services of all modules to stop |
 
 Log lines of services (`ctx.log`) and errors in callbacks go to the buffer
 `*emrs-log*`.

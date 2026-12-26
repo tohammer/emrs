@@ -1,6 +1,6 @@
 # 0003 — The synchronous wait reads only the module's pipe and drains itself
 
-Date: 2026-10-13
+Date: 2026-10-13, revised 2026-12-26
 Status: accepted
 
 ## Context
@@ -45,9 +45,26 @@ The filter does not drain while `emrs--waiting` is bound to its module; it
 sets the module's `woken` flag. The runtime writes one byte per transition of
 its wake-pending flag and clears that flag only in `drain`, so no further
 byte arrives and `accept-process-output` returns at once. The loop drains
-before every test of the completion predicate. When the wait is left by a
-non-local exit with `woken` set, it schedules a drain with a timer, because
-the byte is read and the runtime will not write another one.
+before every test of the completion predicate.
+
+With `woken` set, the filter also starts a timer of 2 ms that drains, because
+the byte is read and the runtime will not write another one. The loop gets
+control back at once and cancels the timer with its own drain. The timer
+fires in two cases: the wait was left by a non-local exit, or
+`accept-process-output` runs a timer or a sentinel that itself waits for this
+module. The first version of this decision had no answer to the second case
+and claimed that such code waits at most 0.1 s. In fact it held up the very
+loop it depended on, and Emacs hung.
+
+While a callback runs (`dispatching`), the filter only sets `woken`, and the
+dispatch loop starts a drain when it has finished. Fetching at that point
+would release the producers of the streams and move their items into the
+unbounded Lisp queue. A synchronous wait inside a callback has to fetch,
+because its answer is behind the other deliveries in the module's single
+queue. It dispatches the answers of synchronous waits and queues the rest. As
+long as the fetches bring nothing for a wait, it puts the next one off by a
+tenth of the time without progress, at most 0.1 s, unless the last one was
+full.
 
 ## Consequences
 
@@ -55,9 +72,17 @@ the byte is read and the runtime will not write another one.
   and their callbacks.
 - Process output of other packages is not handled during a synchronous wait.
   A callback or timer that needs it must not be run from inside one.
-- Code that runs from a timer during the wait and itself waits for this
-  module with `(accept-process-output nil ...)` sees no deliveries until the
-  synchronous wait takes its next turn, at most 0.1 s later.
-- The lost wake-up after a quit is covered only by
-  `emrs-test-stream-sync-quit-cancels-the-stream`, which hits the window in
-  about one run in twelve without the recovery.
+- Code that runs from a timer or sentinel during the wait and itself waits for
+  this module with `(accept-process-output nil ...)` gets its deliveries about
+  2 ms after each wake-up. This needs timers, so it does not work with an
+  integer JUST-THIS-ONE.
+- If the synchronous wait was made in a callback, such code gets nothing until
+  that callback returns, like everything else, and so waits forever unless it
+  has a timeout. It must use `emrs-call-sync` or `emrs-call-stream-sync`.
+- An answer to a wait inside a callback can be noticed up to a tenth of the
+  waiting time late, at most 0.1 s. In return, a stream of capacity 64 queues
+  about 4,500 items during a wait of 3 s instead of 218,000.
+- The pipe is not locked to a thread (`set-process-thread` with nil), so any
+  Lisp thread can wait. Another thread may read the wake-up and dispatch the
+  answer; the waiting one then notices it at its next turn, at most 0.1 s
+  later.
