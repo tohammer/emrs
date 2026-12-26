@@ -888,12 +888,17 @@ Signal a `user-error' if nothing works."
          module module-file-suffix))))
 
 (defun emrs-install--load-failure (module file err)
-  "Signal a `user-error' about ERR when loading FILE of MODULE."
+  "Signal a `user-error' about ERR when loading FILE of MODULE.
+Suggest a local build where a checkout allows it: the checksum of a
+download was right, so the same file again would fail as well."
   (user-error
-   "Cannot load the %s module from %s: %s\nPlatform: %s; system-configuration: %s; Emacs %s\nThe release files need Linux with glibc 2.28 or later, or macOS on Apple silicon.\nTo install the module again: M-x emrs-install-module"
+   "Cannot load the %s module from %s: %s\nPlatform: %s; system-configuration: %s; Emacs %s\nThe release files need Linux with glibc 2.28 or later, or macOS on Apple silicon.\n%s"
    module file (error-message-string err)
    (or (emrs-install-platform) "unknown")
-   system-configuration emacs-version))
+   system-configuration emacs-version
+   (if (emrs-install--checkout module)
+       "To build the module on this machine instead: C-u M-x emrs-install-module"
+     "To install the module again: M-x emrs-install-module.  If that does not help, build it from a checkout of the package (see its README).")))
 
 (defun emrs-install-load (module)
   "Load the emrs module MODULE and return its handle.

@@ -120,7 +120,10 @@ A `rust-toolchain.toml` in the module's repository overrides the input
    could answer there, and the question would hang the daemon's startup.
 
 If none works, the error says what was tried. A loaded module that reports
-another version than the registered one gives a warning.
+another version than the registered one gives a warning. If the file exists
+but does not load, for example because glibc is older than 2.28, build the
+module instead with `C-u M-x emrs-install-module`; this needs the package's
+checkout.
 
 ## Release layout
 

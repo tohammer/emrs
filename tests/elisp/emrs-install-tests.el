@@ -1192,6 +1192,29 @@ before loading.  Return (EXIT . OUTPUT)."
       (should (string-match-p "^Platform: .*; system-configuration: .*; Emacs "
                               (cdr res))))))
 
+(ert-deftest emrs-install-test-load-failure-suggests-the-build ()
+  ;; The checksum of a downloaded module was right, so the same download
+  ;; again does not help, for example where glibc is too old.
+  (emrs-install-test--with-env (_dir root)
+    (let* ((setup (lambda (source)
+                    `(let ((f (emrs-install--installed-file 'emrs-test "0.1.0")))
+                       (emrs-install-register 'emrs-test :version "0.1.0"
+                                              :source ,source)
+                       (make-directory (file-name-directory f) t)
+                       (write-region "not a module" nil f))))
+           (with-checkout
+            (cdr (emrs-install-test--run
+                  "0.1.0" root
+                  (funcall setup (expand-file-name "elisp/emrs.el"
+                                                   emrs-install-test--repo)))))
+           (without (cdr (emrs-install-test--run "0.1.0" root
+                                                 (funcall setup nil)))))
+      (should (string-match-p "^To build the module on this machine instead: C-u M-x emrs-install-module$"
+                              with-checkout))
+      (should-not (string-match-p "again" with-checkout))
+      (should (string-match-p "^To install the module again: M-x emrs-install-module\\.  If that does not help, build it from a checkout of the package (see its README)\\.$"
+                              without)))))
+
 (ert-deftest emrs-install-test-load-version-warning-names-loaded-file ()
   ;; The module is already loaded from elsewhere; the registered version
   ;; is installed too.  The warning names the file that was loaded.

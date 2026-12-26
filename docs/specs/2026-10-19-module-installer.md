@@ -191,8 +191,10 @@ the same file.
 - If loading signals an error, the installer signals a `user-error` with
   the file, the error, the platform it detected, `system-configuration`,
   `emacs-version`, what the release files need (Linux: glibc 2.28 or later;
-  macOS: Apple silicon) and `M-x emrs-install-module` as the way to install
-  again.
+  macOS: Apple silicon) and what to do: `C-u M-x emrs-install-module`, which
+  builds the module, if there is a checkout, because the same release file
+  would fail again; else `M-x emrs-install-module` to install it again and
+  the README of the package for a build.
 
 A package calls `emrs-install-load` where it calls `emrs-load-module` today.
 
