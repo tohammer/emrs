@@ -398,3 +398,58 @@ fn many_instances_run_side_by_side() {
         assert_eq!(host.call::<String>(Request::Echo(i.to_string())).unwrap(), i.to_string());
     }
 }
+
+#[test]
+fn stopping_a_terminated_host_returns_its_state_again() {
+    let mut stopped = host().with_timeout(Duration::from_millis(500));
+    assert_eq!(stopped.stop(), State::Stopped);
+    assert_eq!(stopped.stop(), State::Stopped);
+
+    let mut failed = Host::<Probe>::start(Start::Fail).with_timeout(Duration::from_millis(500));
+    for _ in 0..2 {
+        let (state, error) = failed.wait_exit();
+        assert_eq!(state, State::Failed);
+        let error = error.expect("the failure is reported every time");
+        assert_eq!((error.kind(), error.message()), (ErrorKind::Failed, "cannot start"));
+    }
+    assert_eq!(failed.stop(), State::Failed);
+}
+
+#[test]
+fn a_cancelled_stream_ends_with_the_items_received_before() {
+    let mut host = host().with_timeout(Duration::from_millis(500));
+    let call = host.begin_stream(Request::Endless).unwrap();
+    while host.items_received(call) < 10 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    host.cancel(call);
+    let result = host.finish_stream::<u32>(call);
+    assert_eq!(result.status, StreamEnd::Failed);
+    assert_eq!(result.error.unwrap().kind(), ErrorKind::Cancelled);
+    assert_eq!(result.items, (0..result.items.len() as u32).collect::<Vec<u32>>());
+    assert!(result.items.len() >= 10);
+}
+
+#[test]
+fn cancelling_before_the_end_is_received_discards_what_is_queued() {
+    let mut host = host();
+    let call = host.begin_stream(Request::Count { n: 3, capacity: 8 }).unwrap();
+    std::thread::sleep(Duration::from_millis(200)); // the stream has ended, but the host has not looked
+    host.cancel(call);
+    assert_eq!(host.items_received(call), 0);
+    let result = host.finish_stream::<u32>(call);
+    assert_eq!((result.items.len(), result.error.unwrap().kind()), (0, ErrorKind::Cancelled));
+}
+
+#[test]
+fn cancelling_a_finished_stream_does_nothing() {
+    let mut host = host();
+    let call = host.begin_stream(Request::Count { n: 3, capacity: 8 }).unwrap();
+    while host.items_received(call) < 3 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    host.items_received(call); // receives the end too
+    host.cancel(call);
+    assert_eq!(host.finish_stream::<u32>(call).status, StreamEnd::Done);
+}
