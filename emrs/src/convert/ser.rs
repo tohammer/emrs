@@ -457,6 +457,15 @@ mod tests {
     }
 
     #[test]
+    fn non_ascii_names_are_keywords_that_lisp_can_match() {
+        #[derive(Serialize)]
+        enum Message {
+            Maß { größe_mm: u32 },
+        }
+        assert_eq!(ser(&Message::Maß { größe_mm: 3 }), "(:maß :größe-mm 3)");
+    }
+
+    #[test]
     fn custom_serialize_errors_are_reported() {
         struct Bad;
         impl Serialize for Bad {

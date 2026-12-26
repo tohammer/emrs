@@ -74,4 +74,11 @@
       (should (eq (car err) 'decode))
       (should (string-match-p "raw bytes" (cadr err))))))
 
+;; `intern' of the module API takes ASCII only.
+(ert-deftest emrs-review-non-ascii-names-are-ordinary-keywords ()
+  (emrs-test--with-instance (inst "types" nil)
+    (let ((reply (emrs-call-sync inst '(:size (:maß :größe-mm 3)) 5)))
+      (should (eq (car reply) :maß))
+      (should (equal (plist-get (cdr reply) :größe-mm) 3)))))
+
 ;;; emrs-rust-review-tests.el ends here

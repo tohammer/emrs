@@ -546,6 +546,16 @@ mod tests {
     }
 
     #[test]
+    fn a_module_name_may_be_non_ascii() {
+        let mut fake = Fake::new();
+        let mut module = module();
+        module.name = "größe";
+        define(&fake.env(), Box::leak(Box::new(module))).unwrap();
+        let info = fake.read("größe--emrs-info");
+        assert!(fake.is_defined(info));
+    }
+
+    #[test]
     fn a_panicking_error_payload_keeps_the_rest_of_the_drain() {
         let module = module();
         module.core.push(reply(1, 1u32));

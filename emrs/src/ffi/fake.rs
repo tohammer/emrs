@@ -15,6 +15,9 @@ use std::os::raw::{c_char, c_int, c_void};
 #[derive(Clone, Debug, PartialEq)]
 enum Obj {
     Sym(String),
+    /// Symbol whose name is a unibyte string with bytes above 127, which the
+    /// reader never produces. Printed with octal escapes.
+    RawSym(Vec<u8>),
     Int {
         neg: bool,
         mag: u128,
@@ -33,6 +36,9 @@ enum Obj {
 struct Heap {
     objs: Vec<Obj>,
     symbols: HashMap<String, usize>,
+    raw_symbols: HashMap<Vec<u8>, usize>,
+    /// Function definitions made with `fset`.
+    functions: HashMap<usize, usize>,
     pending: Option<(usize, usize)>,
     /// Signal this symbol in the funcall that many calls ahead (1: the next).
     signal_in: Option<(usize, &'static str)>,
@@ -50,6 +56,19 @@ impl Heap {
         }
         let i = self.alloc(Obj::Sym(name.to_string()));
         self.symbols.insert(name.to_string(), i);
+        i
+    }
+
+    /// The symbol with a unibyte name.
+    fn sym_from_bytes(&mut self, name: &[u8]) -> usize {
+        if let (true, Ok(name)) = (name.is_ascii(), std::str::from_utf8(name)) {
+            return self.sym(name);
+        }
+        if let Some(&i) = self.raw_symbols.get(name) {
+            return i;
+        }
+        let i = self.alloc(Obj::RawSym(name.to_vec()));
+        self.raw_symbols.insert(name.to_vec(), i);
         i
     }
 
@@ -78,6 +97,11 @@ impl Heap {
     fn print(&self, i: usize, out: &mut String) {
         match &self.objs[i] {
             Obj::Sym(name) => out.push_str(name),
+            Obj::RawSym(name) => {
+                for &b in name {
+                    if b.is_ascii() { out.push(b as char) } else { out.push_str(&format!("\\{b:o}")) }
+                }
+            }
             Obj::Int { neg, mag } => {
                 if *neg {
                     out.push('-');
@@ -337,6 +361,11 @@ impl Fake {
         self.heap.signal_in = Some((calls, symbol));
     }
 
+    /// True if `fset` gave `symbol` a function.
+    pub(crate) fn is_defined(&self, symbol: Value) -> bool {
+        self.heap.functions.contains_key(&to_index(symbol.0))
+    }
+
     /// The pending signal as `(SYMBOL . DATA)`, if any.
     pub(crate) fn pending(&self) -> Option<String> {
         self.heap.pending.map(|(symbol, data)| {
@@ -452,6 +481,20 @@ unsafe extern "C" fn funcall(
         }
         "symbol-name" => match h.objs[args[0]].clone() {
             Obj::Sym(s) => h.alloc(Obj::Str(s)),
+            Obj::RawSym(s) => h.alloc(Obj::Bytes(s)),
+            _ => {
+                h.signal("wrong-type-argument", args[0]);
+                nil
+            }
+        },
+        "fset" => {
+            h.functions.insert(args[0], args[1]);
+            args[1]
+        }
+        "provide" => args[0],
+        "intern" => match h.objs[args[0]].clone() {
+            Obj::Str(s) => h.sym(&s),
+            Obj::Bytes(s) => h.sym_from_bytes(&s),
             _ => {
                 h.signal("wrong-type-argument", args[0]);
                 nil
@@ -476,14 +519,15 @@ unsafe extern "C" fn funcall(
 }
 
 unsafe extern "C" fn intern(env: *mut emacs_env, name: *const c_char) -> emacs_value {
-    let name = unsafe { CStr::from_ptr(name) }.to_str().unwrap();
-    unsafe { to_value(heap(env).sym(name)) }
+    // Emacs takes ASCII only: it makes other names unibyte, byte by byte.
+    let name = unsafe { CStr::from_ptr(name) }.to_bytes();
+    unsafe { to_value(heap(env).sym_from_bytes(name)) }
 }
 
 unsafe extern "C" fn type_of(env: *mut emacs_env, arg: emacs_value) -> emacs_value {
     let h = unsafe { heap(env) };
     let name = match &h.objs[to_index(arg)] {
-        Obj::Sym(_) => "symbol",
+        Obj::Sym(_) | Obj::RawSym(_) => "symbol",
         Obj::Int { .. } => "integer",
         Obj::Float(_) => "float",
         Obj::Str(_) | Obj::Bytes(_) | Obj::Raw(_) => "string",
@@ -711,6 +755,17 @@ mod tests {
         let big = env.make_big(true, u64::MAX as u128 + 5).unwrap();
         assert_eq!(env.extract_big(big).unwrap(), Some((true, u64::MAX as u128 + 5)));
         assert_eq!(fake.print(list), "(1 \"hé\")");
+    }
+
+    #[test]
+    fn non_ascii_names_make_the_symbols_the_reader_makes() {
+        let mut fake = Fake::new();
+        let read = fake.read("(:größe)");
+        let env = fake.env();
+        let symbol = env.intern(":größe").unwrap();
+        assert_eq!(env.symbol_name(symbol).unwrap(), ":größe");
+        let read = env.car(read).unwrap();
+        assert_eq!(symbol.0, read.0, "{} and {}", fake.print(symbol), fake.print(read));
     }
 
     #[test]

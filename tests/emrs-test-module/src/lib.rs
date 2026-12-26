@@ -37,12 +37,19 @@ struct Shapes {
     shapes: Vec<Shape>,
 }
 
+/// Names that are not ASCII.
+#[derive(Serialize, Deserialize)]
+enum Size {
+    Maß { größe_mm: u32 },
+}
+
 #[derive(Deserialize)]
 enum TypesRequest {
     Scalars(Scalars),
     Shapes(Shapes),
     Shape(Shape),
     Bytes(ByteBuf),
+    Size(Size),
 }
 
 struct Types;
@@ -63,6 +70,7 @@ impl Service for Types {
             TypesRequest::Shapes(v) => reply.ok(v),
             TypesRequest::Shape(v) => reply.ok(v),
             TypesRequest::Bytes(v) => reply.ok(v),
+            TypesRequest::Size(v) => reply.ok(v),
         }
     }
 }

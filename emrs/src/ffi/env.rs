@@ -48,7 +48,13 @@ impl Env {
         self.check().map(|()| Value(value))
     }
 
+    /// The symbol that the Lisp reader makes of `name`.
     pub(crate) fn intern(&self, name: &str) -> Res<Value> {
+        if !name.is_ascii() {
+            // `intern` of the module API takes ASCII only. It gives other
+            // names a unibyte symbol name, which no symbol in Lisp code has.
+            return self.call("intern", &[self.make_string(name)?]);
+        }
         let name = CString::new(name).expect("symbol name contains NUL");
         self.checked(raw!(self.intern(name.as_ptr())))
     }
