@@ -173,6 +173,11 @@ jobs:
           if [ -n "$PACKAGE" ]; then
             args+=(-p "$PACKAGE")
           fi
+          # Every platform builds the dependencies of the repository's Cargo.lock.
+          workspace=$(cargo locate-project --workspace --message-format plain)
+          if [ -f "$(dirname "${workspace//\\//}")/Cargo.lock" ]; then
+            args+=(--locked)
+          fi
           cargo emacs package "${args[@]}"
           count=$(find "$RUNNER_TEMP/dist" -type f | wc -l | tr -d " ")
           if [ "$count" -ne 1 ]; then

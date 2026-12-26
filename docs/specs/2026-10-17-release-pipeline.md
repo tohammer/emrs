@@ -158,7 +158,9 @@ Jobs:
    table). Installs the toolchain and its target, `cargo-emacs` as `cargo-emacs`
    says, and for Linux pinned versions of zig and `cargo-zigbuild`. Runs
    `cargo emacs package --target <triple> [-p <package>] --dir $RUNNER_TEMP/dist`, with
-   `--zigbuild` and the triple `<triple>.2.28` on Linux. The run must produce
+   `--zigbuild` and the triple `<triple>.2.28` on Linux, and with `--locked`
+   if the workspace has a `Cargo.lock`, so that all platforms build the same
+   dependencies. The run must produce
    exactly one file. On Linux, the highest `GLIBC_` symbol version that
    `readelf --dyn-syms -W` reports for the file must be at most 2.28
    ([ADR 0005](../decisions/0005-linux-builds-with-zigbuild-against-glibc-2-28.md)).
@@ -240,6 +242,7 @@ is uploaded unless all builds and tests passed:
 | A platform in `platforms` is not in the table | `prepare` fails and names it |
 | `platforms` is empty, not an array of strings, or has duplicates | `prepare` fails and shows the value |
 | A build produces no file or more than one | `build` fails; the message points to `package` |
+| The repository's `Cargo.lock` does not match its manifests | `build` fails with Cargo's error |
 | A Linux library needs glibc newer than 2.28 | `build` fails and names the symbol version found |
 | `cargo metadata` fails in a test job | `test` fails with Cargo's error |
 | Smoke test or `test-command` fails | `test` fails; `publish` does not run |

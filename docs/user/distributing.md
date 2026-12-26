@@ -20,7 +20,10 @@ One version string names a release: the `version` in the module's
 and its `;; Version:` header should match.
 
 1. Before a release, set the version to the release number, for example
-   `1.3.0`, in `Cargo.toml` and in the package's Elisp.
+   `1.3.0`, in `Cargo.toml` and in the package's Elisp. If the repository
+   has a `Cargo.lock`, commit it with the new version too (`cargo check`
+   updates it): the workflow builds with `--locked` and fails if it is out
+   of date.
 2. Tag the commit `v1.3.0` and push the tag.
 3. After the release, set both to the next version with the suffix
    `-snapshot`, for example `1.4.0-snapshot`.
