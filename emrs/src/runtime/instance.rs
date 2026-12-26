@@ -11,6 +11,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -239,9 +240,15 @@ fn panic_message(panic: Box<dyn Any + Send>) -> String {
     }
 }
 
+/// The error for work that got no thread; an internal fault for the caller.
+fn no_thread(error: &io::Error) -> Error {
+    Error::with_kind(ErrorKind::Protocol, format!("cannot start a thread: {error}"))
+}
+
 impl<S: Service> Actor<S> {
-    /// Create an instance and queue its start.
-    pub(crate) fn spawn(core: &Arc<Core>, args: S::Args) -> Arc<Actor<S>> {
+    /// Create an instance and queue its start. On an error there is no
+    /// instance.
+    pub(crate) fn spawn(core: &Arc<Core>, args: S::Args) -> Result<Arc<Actor<S>>, Error> {
         let shared = Arc::new(Shared {
             id: core.next_id(),
             core: core.clone(),
@@ -255,37 +262,54 @@ impl<S: Service> Actor<S> {
             me: me.clone(),
         });
         core.register(actor.shared.id, actor.clone());
-        actor.enqueue(Envelope::Start(args));
-        actor
+        if let Err((_, error)) = actor.enqueue(Envelope::Start(args)) {
+            core.unregister(actor.shared.id);
+            return Err(no_thread(&error));
+        }
+        Ok(actor)
     }
 
     fn context(&self) -> Context<S> {
         Context { shared: self.shared.clone(), actor: self.me.clone() }
     }
 
-    /// Enqueue a typed request.
+    /// Enqueue a typed request. On an error nothing is queued and nothing
+    /// will be delivered for `call`.
     pub(crate) fn send(&self, request: S::Request, call: Option<u64>, mode: Mode) -> Result<(), Error> {
         let reply = self.shared.begin(call, mode)?;
-        self.enqueue(Envelope::Request(request, reply));
+        if let Err((unsent, error)) = self.enqueue(Envelope::Request(request, reply)) {
+            // Cancel first: the reply must not report `no-reply` when dropped.
+            if let Some(call) = call {
+                self.shared.cancel_call(call);
+            }
+            drop(unsent);
+            return Err(no_thread(&error));
+        }
         Ok(())
     }
 
-    fn enqueue(&self, envelope: Envelope<S>) {
+    /// Put a message into the mailbox and make sure that a pool job handles
+    /// it. If there is no job and none can start, return the message.
+    fn enqueue(&self, envelope: Envelope<S>) -> Result<(), (Envelope<S>, io::Error)> {
         let mut mailbox = self.mailbox.lock().unwrap();
         if mailbox.closed && !matches!(envelope, Envelope::Stop) {
             drop(mailbox);
             if let Envelope::Request(_, reply) = envelope {
                 reply.fail(ErrorKind::Stopped, "the instance is stopping");
             }
-            return;
+            return Ok(());
+        }
+        if !mailbox.scheduled {
+            let actor = self.me.upgrade().expect("actor is alive while it is used");
+            // The job needs the mailbox lock, so it finds the message.
+            if let Err(error) = self.shared.core.pool.submit(move || actor.run()) {
+                drop(mailbox);
+                return Err((envelope, error));
+            }
+            mailbox.scheduled = true;
         }
         mailbox.queue.push_back(envelope);
-        if !mailbox.scheduled {
-            mailbox.scheduled = true;
-            drop(mailbox);
-            let actor = self.me.upgrade().expect("actor is alive while it is used");
-            self.shared.core.pool.submit(move || actor.run());
-        }
+        Ok(())
     }
 
     /// Pool job: process messages until the mailbox is empty.
@@ -398,7 +422,15 @@ impl<S: Service> AnyActor for Actor<S> {
                 reply.fail(ErrorKind::Stopped, "the instance stopped before handling the request");
             }
         }
-        self.enqueue(Envelope::Stop);
+        if let Err((_, error)) = self.enqueue(Envelope::Stop) {
+            // `stop` cannot run, but the instance must end. No job is running
+            // it, so the state is free. It is leaked: service code, and so its
+            // `Drop`, never runs on this thread, which may be the Emacs thread.
+            if let Ok(mut service) = self.service.lock() {
+                std::mem::forget(service.take());
+            }
+            self.fail(Error::with_kind(ErrorKind::Failed, format!("cannot start a thread to stop: {error}")));
+        }
     }
 
     fn send_lisp(&self, env: &Env, request: Value, call: Option<u64>, mode: Mode) -> Result<(), Fail> {
@@ -429,16 +461,20 @@ impl<S: Service> Context<S> {
     }
 
     /// Run `task` on the runtime's pool. Its token is cancelled when the
-    /// instance stops.
+    /// instance stops. If the system gives no thread for it, the task is
+    /// dropped and the failure logged.
     pub fn spawn(&self, task: impl FnOnce(CancelToken) + Send + 'static) {
         let token = self.shared.token.child();
         let shared = self.shared.clone();
-        self.shared.core.pool.submit(move || {
+        let submitted = self.shared.core.pool.submit(move || {
             if let Err(panic) = catch_unwind(AssertUnwindSafe(|| task(token))) {
                 let message = format!("instance {}: spawned task panicked: {}", shared.id, panic_message(panic));
                 shared.core.log(Level::Error, message);
             }
         });
+        if let Err(error) = submitted {
+            self.log(Level::Error, format!("spawned task dropped: cannot start a thread: {error}"));
+        }
     }
 
     /// A handle for sending requests to this instance from other threads.
@@ -477,10 +513,15 @@ impl<S: Service> Clone for Address<S> {
 
 impl<S: Service> Address<S> {
     /// Enqueue a request. Its `Reply` reports `is_wanted() == false`. Does
-    /// nothing once the instance has stopped or failed.
+    /// nothing once the instance has stopped or failed. If the system gives
+    /// no thread to handle it, the request is dropped and the failure logged.
     pub fn send(&self, request: S::Request) {
-        if let Some(actor) = self.actor.upgrade() {
-            let _ = actor.send(request, None, Mode::Send);
+        let Some(actor) = self.actor.upgrade() else { return };
+        match actor.send(request, None, Mode::Send) {
+            Err(error) if error.kind != ErrorKind::Stopped => {
+                actor.context().log(Level::Error, format!("message to itself dropped: {}", error.message));
+            }
+            _ => {}
         }
     }
 }
@@ -488,15 +529,28 @@ impl<S: Service> Address<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    struct Probe;
-
-    enum Request {
-        Stop,
+    /// Reports when it is dropped.
+    struct Probe {
+        dropped: mpsc::Sender<()>,
     }
 
-    struct Args;
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            let _ = self.dropped.send(());
+        }
+    }
+
+    enum Request {
+        Echo,
+        Stop,
+        /// Wait for the signal, then answer from a spawned task.
+        Spawn(mpsc::Receiver<()>),
+    }
+
+    struct Args(mpsc::Sender<()>);
 
     macro_rules! only_from_rust {
         ($($ty:ty),*) => {$(
@@ -515,12 +569,17 @@ mod tests {
         type Request = Request;
         type Event = ();
 
-        fn start(_: Args, _: &Context<Self>) -> Result<Self, Error> {
-            Ok(Probe)
+        fn start(args: Args, _: &Context<Self>) -> Result<Self, Error> {
+            Ok(Probe { dropped: args.0 })
         }
 
         fn handle(&mut self, request: Request, reply: Reply, ctx: &Context<Self>) {
             match request {
+                Request::Echo => reply.ok("echo"),
+                Request::Spawn(go) => {
+                    go.recv().unwrap();
+                    ctx.spawn(move |_| reply.ok("spawned"));
+                }
                 Request::Stop => {
                     ctx.stop();
                     reply.ok("stopping");
@@ -553,8 +612,86 @@ mod tests {
     #[test]
     fn an_instance_that_stops_itself_reports_stopping() {
         let core = Core::new("test", || {});
-        let actor = Actor::<Probe>::spawn(&core, Args);
+        let (dropped, _) = mpsc::channel();
+        let actor = Actor::<Probe>::spawn(&core, Args(dropped)).unwrap();
         actor.send(Request::Stop, None, Mode::Send).unwrap();
         assert_eq!(delivered_until(&core, "stopped"), ["running", "stopping", "stopped"]);
+    }
+
+    /// A running instance, and the channel that reports when its state is
+    /// dropped.
+    fn running(core: &Arc<Core>) -> (Arc<Actor<Probe>>, mpsc::Receiver<()>) {
+        let (dropped, drops) = mpsc::channel();
+        let actor = Actor::<Probe>::spawn(core, Args(dropped)).unwrap();
+        assert_eq!(delivered_until(core, "running"), ["running"]);
+        // Wait until the job that ran `start` is gone.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while actor.mailbox.lock().unwrap().scheduled {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (actor, drops)
+    }
+
+    #[test]
+    fn without_a_thread_there_is_no_new_instance() {
+        let core = Core::new("test", || {});
+        core.pool.refuse_threads(true);
+        let (dropped, _drops) = mpsc::channel();
+        let error = Actor::<Probe>::spawn(&core, Args(dropped)).err().expect("no thread, no instance");
+        assert_eq!(error.to_string(), "protocol: cannot start a thread: no threads left");
+        assert!(core.shutdown(Duration::ZERO), "nothing is registered");
+        assert!(core.take(usize::MAX).is_empty());
+    }
+
+    #[test]
+    fn a_request_without_a_thread_is_an_error_and_the_next_one_works() {
+        let core = Core::new("test", || {});
+        let (actor, _drops) = running(&core);
+        core.pool.refuse_threads(true);
+        let error = actor.send(Request::Echo, Some(1), Mode::Call).unwrap_err();
+        assert_eq!(error.to_string(), "protocol: cannot start a thread: no threads left");
+        actor.context().address().send(Request::Echo);
+        core.pool.refuse_threads(false);
+        actor.send(Request::Echo, Some(2), Mode::Call).unwrap();
+        assert_eq!(
+            delivered_until(&core, "reply"),
+            ["log instance 1: message to itself dropped: cannot start a thread: no threads left", "reply 2"]
+        );
+    }
+
+    #[test]
+    fn a_stop_without_a_thread_fails_the_instance() {
+        let core = Core::new("test", || {});
+        let (actor, drops) = running(&core);
+        core.pool.refuse_threads(true);
+        actor.request_stop();
+        assert_eq!(
+            delivered_until(&core, "failed"),
+            ["stopping", "failed failed: cannot start a thread to stop: no threads left"]
+        );
+        assert!(core.shutdown(Duration::ZERO), "the instance is gone");
+        drop(actor);
+        assert!(drops.try_recv().is_err(), "the state is not dropped on this thread");
+    }
+
+    #[test]
+    fn a_spawned_task_without_a_thread_is_dropped_and_logged() {
+        let core = Core::new("test", || {});
+        let (actor, _drops) = running(&core);
+        let (go, wait) = mpsc::channel();
+        actor.send(Request::Spawn(wait), Some(1), Mode::Call).unwrap();
+        core.pool.refuse_threads(true);
+        go.send(()).unwrap();
+        assert_eq!(
+            delivered_until(&core, "log"),
+            [
+                "error 1 no-reply: the handler did not answer",
+                "log instance 1: spawned task dropped: cannot start a thread: no threads left"
+            ]
+        );
+        core.pool.refuse_threads(false);
+        actor.send(Request::Echo, Some(2), Mode::Call).unwrap();
+        assert_eq!(delivered_until(&core, "reply"), ["reply 2"]);
     }
 }

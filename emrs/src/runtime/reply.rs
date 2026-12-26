@@ -332,7 +332,7 @@ mod tests {
     #[test]
     fn producer_blocks_at_capacity_until_emacs_drains() {
         let core = Core::new("test", || {});
-        let actor = Actor::<Producer>::spawn(&core, ());
+        let actor = Actor::<Producer>::spawn(&core, ()).unwrap();
         let (done, finished) = mpsc::channel();
         actor.send(Job { n: 20, capacity: 4, done }, Some(1), Mode::Stream).unwrap();
 
@@ -353,7 +353,7 @@ mod tests {
     #[test]
     fn cancel_wakes_a_blocked_producer() {
         let core = Core::new("test", || {});
-        let actor = Actor::<Producer>::spawn(&core, ());
+        let actor = Actor::<Producer>::spawn(&core, ()).unwrap();
         let (done, finished) = mpsc::channel();
         actor.send(Job { n: 20, capacity: 2, done }, Some(1), Mode::Stream).unwrap();
         std::thread::sleep(Duration::from_millis(100));
@@ -377,7 +377,7 @@ mod tests {
     #[test]
     fn items_that_go_back_to_the_queue_still_count_against_the_capacity() {
         let core = Core::new("test", || {});
-        let actor = Actor::<Producer>::spawn(&core, ());
+        let actor = Actor::<Producer>::spawn(&core, ()).unwrap();
         let (done, finished) = mpsc::channel();
         actor.send(Job { n: 20, capacity: 4, done }, Some(1), Mode::Stream).unwrap();
         for _ in 0..5 {

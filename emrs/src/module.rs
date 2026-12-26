@@ -33,7 +33,7 @@ pub fn entry<S: Service>() -> ServiceEntry {
 
 fn start_service<S: Service>(core: &Arc<Core>, env: &Env, args: Value) -> Result<u64, Fail> {
     let args: S::Args = from_lisp(env, args)?;
-    Ok(Actor::<S>::spawn(core, args).shared().id)
+    Ok(Actor::<S>::spawn(core, args)?.shared().id)
 }
 
 struct Module {

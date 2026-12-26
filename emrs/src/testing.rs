@@ -60,6 +60,7 @@ fn downcast<T: 'static>(value: AnyBox, what: &str) -> T {
 
 impl<S: Service> Host<S> {
     /// Start an instance. Operations wait up to five seconds by default.
+    /// Panics if the system gives no thread to run it on.
     pub fn start(args: S::Args) -> Host<S> {
         let signal = Arc::new((Mutex::new(false), Condvar::new()));
         let waker = signal.clone();
@@ -67,7 +68,7 @@ impl<S: Service> Host<S> {
             *waker.0.lock().unwrap() = true;
             waker.1.notify_all();
         });
-        let actor = Actor::<S>::spawn(&core, args);
+        let actor = Actor::<S>::spawn(&core, args).unwrap_or_else(|error| panic!("{error}"));
         Host {
             core,
             actor,
