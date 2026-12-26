@@ -36,10 +36,11 @@ impl From<Exit> for SerError {
 }
 
 /// Maximum nesting depth of an encoded value. Serialization recurses on the
-/// stack of the Emacs thread, whose overflow would end Emacs. The limit is far
-/// above the one for decoding because it only protects the stack: a service
-/// may answer with a deep tree.
-const MAX_DEPTH: usize = 1024;
+/// stack of the Emacs thread, whose overflow would end Emacs. Measured on x86_64
+/// Linux, a level takes up to 2 KiB in a debug build and 0.4 KiB in a release
+/// build, so this uses about half of the smallest main thread stack, 1 MiB on
+/// Windows.
+const MAX_DEPTH: usize = 256;
 
 type Result<T> = std::result::Result<T, SerError>;
 
@@ -363,7 +364,7 @@ impl ser::SerializeMap for MapSer<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::to_lisp;
+    use super::{MAX_DEPTH, to_lisp};
     use crate::ffi::fake::Fake;
     use serde::Serialize;
     use std::collections::BTreeMap;
@@ -516,12 +517,37 @@ mod tests {
 
     #[test]
     fn nesting_is_limited() {
-        let message = Some("value is nested deeper than 1024 levels".to_string());
-        assert_eq!(ser_error(&Lists(1024)), None);
-        assert_eq!(ser_error(&Lists(1025)), message);
+        let message = Some("value is nested deeper than 256 levels".to_string());
+        assert_eq!(ser_error(&Lists(256)), None);
+        assert_eq!(ser_error(&Lists(257)), message);
         assert_eq!(ser_error(&Lists(1_000_000)), message);
-        assert_eq!(ser_error(&Mixed(1024)), None);
+        assert_eq!(ser_error(&Mixed(256)), None);
         assert_eq!(ser_error(&Mixed(1_000_000)), message);
+    }
+
+    /// The smallest main thread stack is 1 MiB, on Windows. A quarter of it is
+    /// left for what Emacs has on the stack when it calls the module.
+    #[test]
+    fn the_deepest_value_fits_on_a_small_stack() {
+        #[derive(Serialize)]
+        enum Tree {
+            Leaf,
+            Not(Box<Tree>),
+            Map(BTreeMap<String, Tree>),
+            Node { name: String, children: Vec<Tree> },
+        }
+        fn nested(wrap: fn(Tree) -> Tree) {
+            let value = (0..2 * MAX_DEPTH).fold(Tree::Leaf, |tree, _| wrap(tree));
+            assert!(ser_error(&value).unwrap().contains("nested deeper"));
+        }
+        let run = || {
+            // The variants whose serialization takes the most stack.
+            nested(|tree| Tree::Not(Box::new(tree)));
+            nested(|tree| Tree::Map([("k".to_string(), tree)].into()));
+            nested(|tree| Tree::Node { name: "n".into(), children: vec![tree] });
+            assert_eq!(ser_error(&Lists(MAX_DEPTH)), None);
+        };
+        std::thread::Builder::new().stack_size(768 << 10).spawn(run).unwrap().join().unwrap();
     }
 
     #[test]
