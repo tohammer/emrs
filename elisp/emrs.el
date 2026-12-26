@@ -339,7 +339,7 @@ suspended.  The rest is queued for that loop.  That includes the answers
 of other synchronous waits, which this one may have interrupted.
 
 Return `awaited' if such a delivery came, `more' if the module probably
-has more to fetch at once, and nil otherwise."
+has more to fetch at once, `idle' if it had nothing, and nil otherwise."
   (let* ((inhibit-quit t)
          (new (emrs--take m))
          (count 0) (awaited nil) (rest nil))
@@ -357,7 +357,8 @@ has more to fetch at once, and nil otherwise."
     (dolist (delivery (nreverse awaited))
       (emrs--dispatch m delivery))
     (cond (awaited 'awaited)
-          ((>= count (max 1 emrs-drain-max)) 'more))))
+          ((>= count (max 1 emrs-drain-max)) 'more)
+          ((= count 0) 'idle))))
 
 (defun emrs--wait (start timeout finished-p message)
   "Call START, which sends a request, and wait for the call it returns.
@@ -410,12 +411,12 @@ makes the wait signal `quit' and stays pending for the code outside."
               (emrs--signal (emrs--err 'timeout message)))
             (funcall accept (if deadline (min (- deadline now) 0.1) 0.1))
             (if fetched
-                (setq progress now)
+                (unless (eq fetched 'idle) (setq progress now))
               ;; Each fetch lets the producers of other streams go on, whose
               ;; items then pile up in the queue.  If the last one brought
-              ;; nothing for this wait, put the next one off by a tenth of
-              ;; the time without progress.  No wake-up comes before it, so
-              ;; this only sleeps.
+              ;; deliveries, but none for this wait, put the next one off by
+              ;; a tenth of the time without progress.  No wake-up comes
+              ;; before it, so this only sleeps.
               (when (emrs--module-woken m)
                 (setq now (float-time))
                 (let ((pause (min 0.1 (* 0.1 (- now progress)))))

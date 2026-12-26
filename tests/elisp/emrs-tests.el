@@ -791,6 +791,19 @@ The stream has capacity 8 and a fast producer."
   (emrs-test--with-instance (slow "probe" :ok)
     (should (< (emrs-test--pending-after (lambda () (emrs-call-sync slow '(:slow 500) 5))) 2000))))
 
+(ert-deftest emrs-test-call-sync-in-a-callback-notices-the-answer-at-once ()
+  (emrs-test--with-instance (inst "probe" :ok)
+    (let ((times nil))
+      (dotimes (i 3)
+        (emrs-call inst '(:echo "outer")
+                   (lambda (_reply _err)
+                     (let ((start (float-time)))
+                       (emrs-call-sync inst '(:slow 500) 5)
+                       (push (- (float-time) start) times))))
+        (should (emrs-test--wait (lambda () (= (length times) (1+ i))))))
+      ;; The best of three, so that a busy machine does not matter.
+      (should (< (apply #'min times) 0.53)))))
+
 (ert-deftest emrs-test-call-sync-in-another-thread ()
   (skip-unless (featurep 'threads))
   (emrs-test--with-instance (inst "probe" :ok)
