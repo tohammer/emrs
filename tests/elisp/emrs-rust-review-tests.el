@@ -81,4 +81,17 @@
       (should (eq (car reply) :maß))
       (should (equal (plist-get (cdr reply) :größe-mm) 3)))))
 
+;;;; Lifecycle
+
+(ert-deftest emrs-review-a-service-that-stops-itself-is-stopping ()
+  (let* ((exits nil)
+         (inst (emrs-start 'emrs-test "probe" :ok
+                           :on-exit (lambda (_inst status _err) (push status exits)))))
+    (emrs-send inst '(:stop-self 500))
+    (should (emrs-test--wait (lambda () (eq (emrs-instance-state inst) 'stopping))))
+    (should-not exits)
+    (should (emrs-test--wait (lambda () exits)))
+    (should (equal exits '(stopped)))
+    (should (eq (emrs-instance-state inst) 'stopped))))
+
 ;;; emrs-rust-review-tests.el ends here

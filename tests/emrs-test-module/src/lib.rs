@@ -117,6 +117,7 @@ enum ProbeRequest {
     PanicError,
     BadEvent,
     BadItem,
+    StopSelf(u64),
 }
 
 #[derive(Serialize)]
@@ -211,6 +212,11 @@ impl Service for Probe {
                 let _ = out.send(Item::Bad);
                 let _ = out.send(Item::Good(3));
                 out.finish();
+            }
+            ProbeRequest::StopSelf(ms) => {
+                // Stay in the handler, so that the stop has to wait.
+                ctx.stop();
+                std::thread::sleep(Duration::from_millis(ms));
             }
         }
     }

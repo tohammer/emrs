@@ -155,14 +155,16 @@ impl Shared {
         true
     }
 
-    /// Move to `Stopping`. Returns false if the instance was already
-    /// stopping or terminal.
+    /// Move to `Stopping` and announce it, since Emacs does not know about a
+    /// stop that the service asked for. Returns false if the instance was
+    /// already stopping or terminal.
     fn set_stopping(&self) -> bool {
         let mut calls = self.calls.lock().unwrap();
         if !matches!(calls.state, State::Starting | State::Running) {
             return false;
         }
         calls.state = State::Stopping;
+        self.core.push(Delivery::State { instance: self.id, state: State::Stopping, error: None });
         true
     }
 
@@ -480,5 +482,79 @@ impl<S: Service> Address<S> {
         if let Some(actor) = self.actor.upgrade() {
             let _ = actor.send(request, None, Mode::Send);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    struct Probe;
+
+    enum Request {
+        Stop,
+    }
+
+    struct Args;
+
+    macro_rules! only_from_rust {
+        ($($ty:ty),*) => {$(
+            impl<'de> serde::Deserialize<'de> for $ty {
+                fn deserialize<D: serde::Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+                    Err(serde::de::Error::custom("only sent from Rust"))
+                }
+            }
+        )*};
+    }
+    only_from_rust!(Args, Request);
+
+    impl Service for Probe {
+        const NAME: &'static str = "probe";
+        type Args = Args;
+        type Request = Request;
+        type Event = ();
+
+        fn start(_: Args, _: &Context<Self>) -> Result<Self, Error> {
+            Ok(Probe)
+        }
+
+        fn handle(&mut self, request: Request, reply: Reply, ctx: &Context<Self>) {
+            match request {
+                Request::Stop => {
+                    ctx.stop();
+                    reply.ok("stopping");
+                }
+            }
+        }
+    }
+
+    /// Everything delivered until `last` appears, as short descriptions.
+    fn delivered_until(core: &Core, last: &str) -> Vec<String> {
+        let mut seen: Vec<String> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !seen.iter().any(|d| d.contains(last)) {
+            assert!(Instant::now() < deadline, "no {last} in {seen:?}");
+            for delivery in core.take(usize::MAX) {
+                seen.push(match delivery {
+                    Delivery::State { state, error: None, .. } => state.as_str().to_string(),
+                    Delivery::State { state, error: Some(error), .. } => format!("{} {error}", state.as_str()),
+                    Delivery::Reply { call, .. } => format!("reply {call}"),
+                    Delivery::Error { call, error, .. } => format!("error {call} {error}"),
+                    Delivery::Log { message, .. } => format!("log {message}"),
+                    _ => "other".to_string(),
+                });
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        seen
+    }
+
+    #[test]
+    fn an_instance_that_stops_itself_reports_stopping() {
+        let core = Core::new("test", || {});
+        let actor = Actor::<Probe>::spawn(&core, Args);
+        actor.send(Request::Stop, None, Mode::Send).unwrap();
+        assert_eq!(delivered_until(&core, "stopped"), ["running", "stopping", "stopped"]);
     }
 }
