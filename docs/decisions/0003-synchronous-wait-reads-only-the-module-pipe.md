@@ -61,15 +61,44 @@ dispatch loop starts a drain when it has finished. Fetching at that point
 would release the producers of the streams and move their items into the
 unbounded Lisp queue. A synchronous wait inside a callback has to fetch,
 because its answer is behind the other deliveries in the module's single
-queue. It dispatches the answers of synchronous waits and queues the rest. As
-long as the fetches bring nothing for a wait, it puts the next one off by a
-tenth of the time without progress, at most 0.1 s, unless the last one was
-full.
+queue. It dispatches the answers of synchronous waits and queues the rest.
+
+Every such fetch frees the capacity of the streams it reads, so their items
+pile up in Lisp for as long as the wait lasts. The wait therefore pauses after
+a fetch that brought stream items but no answer (`emrs--pause`):
+
+- **By the pile.** The first 5,000 items since the last answer are free. After
+  that the pause is 1 ns × items of this fetch × items piled up beyond 5,000.
+  The pile then grows with the square root of the waiting time, for any
+  capacity and also when every fetch is full.
+- **By the time.** The pause is at least a tenth of the time without an
+  answer. This is stricter for small capacities. It is left out after a full
+  fetch, when more is queued already, and when the answer may be behind a
+  stream that the handler of the same instance is still sending: each fetch
+  then frees only `capacity` items, and waiting only delays the answer.
+
+No pause is longer than 0.1 s. After a fetch without stream items there is none:
+nothing piles up, and events are not subject to backpressure.
+
+`emrs.el` cannot see whether a handler or a spawned task sends a stream. It
+takes a stream for one of the handler if it belongs to the instance waited for
+and to an earlier request, until that instance has answered a request later
+than the stream's. A handler that was still sending could not have done that.
+
+At the deadline the wait makes up to ten more fetches while they are full,
+because a pause may have kept an answer waiting that came in time.
+
+A quit is looked for on every turn. Where the caller allows quitting, also in a
+callback through `with-local-quit` or `while-no-input`, Emacs processes it as
+usual: a throw to `while-no-input` for input, otherwise one `quit`. Otherwise,
+in a callback, the wait signals `quit` and leaves `quit-flag` set for the code
+outside.
 
 ## Consequences
 
 - A timeout is exceeded by at most one drain of `emrs-drain-max` deliveries
-  and their callbacks.
+  and their callbacks; inside a callback, by at most eleven such drains without
+  the callbacks.
 - Process output of other packages is not handled during a synchronous wait.
   A callback or timer that needs it must not be run from inside one.
 - Code that runs from a timer or sentinel during the wait and itself waits for
@@ -79,9 +108,28 @@ full.
 - If the synchronous wait was made in a callback, such code gets nothing until
   that callback returns, like everything else, and so waits forever unless it
   has a timeout. It must use `emrs-call-sync` or `emrs-call-stream-sync`.
-- An answer to a wait inside a callback can be noticed up to a tenth of the
-  waiting time late, at most 0.1 s. In return, a stream of capacity 64 queues
-  about 4,500 items during a wait of 3 s instead of 218,000.
+- During a wait of 3 s inside a callback, a fast stream of another instance
+  queues about 5,000 items at capacity 64, 28,000 at 400, and 80,000 at 1024
+  and 4096. Without pauses it is 185,000 to 1,900,000.
+- An answer to a wait inside a callback can be noticed late: up to a tenth of
+  the waiting time, at most 0.1 s, while fewer than `emrs-drain-max` items are
+  in flight; with more, up to 0.1 s for each `emrs-drain-max` of them. Measured
+  after 3 s: 0.1 s at capacity 1024 and 0.35 s at 4096. Without other streams
+  it is noticed at once.
+- An answer behind a stream that the handler sends takes the time to fetch that
+  stream, which grows with the square of its length: 0.1 s for 10,000 items,
+  1 s for 40,000 and about 5 s for 100,000. Items of other streams that arrive
+  meanwhile count as well. A handler should leave a long stream to
+  `ctx.spawn`.
+- As the two kinds of streams look the same at first, the first wait for an
+  instance beside its own spawned stream queues up to 80,000 items in 3 s at
+  any capacity. The runtime knows which it is; if the module told `emrs.el`, a
+  wait could skip the pauses in the one case and keep the pile small in the
+  other.
+- The pile is counted from the last answer. `emrs-call-stream-sync` in a
+  callback, whose own items keep coming, and many short waits in one callback
+  are therefore not slowed down, and items of fast streams beside them pile up
+  without a limit.
 - The pipe is not locked to a thread (`set-process-thread` with nil), so any
   Lisp thread can wait. Another thread may read the wake-up and dispatch the
   answer; the waiting one then notices it at its next turn, at most 0.1 s

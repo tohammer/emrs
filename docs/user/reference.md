@@ -47,7 +47,8 @@ data `(KIND MESSAGE DATA)` on failure.
 - `TIMEOUT` is in seconds. On timeout the call is cancelled and kind
   `timeout` is signalled. Without it they wait until the answer arrives.
 - `C-g` cancels the call and quits. This also works in an emrs callback,
-  although quitting is inhibited there. In other code that inhibits quitting,
+  although quitting is inhibited there. A callback can also wrap the call in
+  `while-no-input` or `with-local-quit`. In other code that inhibits quitting,
   such as a timer or a process filter, wrap the call in `with-local-quit`.
 - They read only the module, so the filters of other processes do not run
   while they wait; timers do.
@@ -56,6 +57,15 @@ data `(KIND MESSAGE DATA)` on failure.
   the call's own answer is dispatched; everything else waits, in order,
   until that callback returns. A timer that runs meanwhile must therefore
   wait with these functions too, not with `accept-process-output`.
+- Inside an emrs callback, while streams of the same module are running, an
+  answer can be noticed late: by up to a tenth of the waiting time, at most
+  0.1 s, for each `emrs-drain-max` items in flight. This limits how many items
+  pile up in Emacs meanwhile.
+- A request waits until the instance has handled the earlier ones. If a
+  handler sends a long stream itself, a call to the same instance from
+  `on-batch` returns only after the end of that stream: after about 1 s for
+  40,000 items, and four times as long for twice as many. Send long streams
+  from `ctx.spawn`.
 - They work in any Lisp thread. The callbacks may run in another one.
 - `emrs-call-stream-sync` signals the stream's error when it fails and kind
   `cancelled` when the service cancels it; the items received until then

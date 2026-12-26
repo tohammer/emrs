@@ -111,6 +111,7 @@ enum ProbeRequest {
     Emit(u32),
     Slow(u64),
     Count { n: u32, capacity: usize },
+    CountInHandler { n: u32, capacity: usize },
     Endless,
     BadReply,
     PanicReply,
@@ -187,6 +188,16 @@ impl Service for Probe {
                     }
                     out.finish();
                 });
+            }
+            // As `Count`, but later requests wait until all items are sent.
+            ProbeRequest::CountInHandler { n, capacity } => {
+                let out = reply.stream::<u32>(capacity);
+                for i in 0..n {
+                    if out.send(i).is_err() {
+                        return;
+                    }
+                }
+                out.finish();
             }
             ProbeRequest::Endless => {
                 let out = reply.stream::<u32>(64);
