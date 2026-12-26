@@ -28,6 +28,8 @@ struct Heap {
     objs: Vec<Obj>,
     symbols: HashMap<String, usize>,
     pending: Option<(usize, usize)>,
+    /// Signal this symbol in the funcall that many calls ahead (1: the next).
+    signal_in: Option<(usize, &'static str)>,
 }
 
 impl Heap {
@@ -62,8 +64,9 @@ impl Heap {
     }
 
     fn signal(&mut self, symbol: &str, data: usize) {
+        // As in Emacs, the first exit stays pending until it is cleared.
         let symbol = self.sym(symbol);
-        self.pending = Some((symbol, data));
+        self.pending.get_or_insert((symbol, data));
     }
 
     fn print(&self, i: usize, out: &mut String) {
@@ -263,7 +266,7 @@ impl Fake {
             free_global_ref: None,
             non_local_exit_check,
             non_local_exit_clear,
-            non_local_exit_get: None,
+            non_local_exit_get,
             non_local_exit_signal,
             non_local_exit_throw: None,
             make_function,
@@ -318,6 +321,12 @@ impl Fake {
         out
     }
 
+    /// Make the `calls`-th funcall from now signal `symbol`, as a quit does
+    /// that arrives in the middle of a module function.
+    pub(crate) fn signal_in(&mut self, calls: usize, symbol: &'static str) {
+        self.heap.signal_in = Some((calls, symbol));
+    }
+
     /// The pending signal as `(SYMBOL . DATA)`, if any.
     pub(crate) fn pending(&self) -> Option<String> {
         self.heap.pending.map(|(symbol, data)| {
@@ -351,8 +360,25 @@ unsafe extern "C" fn non_local_exit_clear(env: *mut emacs_env) {
     unsafe { heap(env).pending = None }
 }
 
+unsafe extern "C" fn non_local_exit_get(
+    env: *mut emacs_env,
+    symbol: *mut emacs_value,
+    data: *mut emacs_value,
+) -> c_int {
+    match unsafe { heap(env) }.pending {
+        Some((s, d)) => {
+            unsafe {
+                *symbol = to_value(s);
+                *data = to_value(d);
+            }
+            sys::FUNCALL_EXIT_SIGNAL
+        }
+        None => sys::FUNCALL_EXIT_RETURN,
+    }
+}
+
 unsafe extern "C" fn non_local_exit_signal(env: *mut emacs_env, symbol: emacs_value, data: emacs_value) {
-    unsafe { heap(env).pending = Some((to_index(symbol), to_index(data))) }
+    unsafe { heap(env).pending.get_or_insert((to_index(symbol), to_index(data))) };
 }
 
 unsafe extern "C" fn make_function(
@@ -379,6 +405,14 @@ unsafe extern "C" fn funcall(
         _ => String::new(),
     };
     let nil = h.sym("nil");
+    match h.signal_in.take() {
+        Some((1, symbol)) => {
+            h.signal(symbol, nil);
+            return to_value(nil);
+        }
+        Some((calls, symbol)) => h.signal_in = Some((calls - 1, symbol)),
+        None => {}
+    }
     let result = match name.as_str() {
         "list" => h.list(&args, None),
         "vector" => h.alloc(Obj::Vector(args)),

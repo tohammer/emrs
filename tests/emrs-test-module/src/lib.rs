@@ -106,6 +106,7 @@ enum ProbeRequest {
     Endless,
     BadReply,
     PanicReply,
+    PanicError,
     BadEvent,
     BadItem,
 }
@@ -191,6 +192,7 @@ impl Service for Probe {
             }
             ProbeRequest::BadReply => reply.ok(Unencodable),
             ProbeRequest::PanicReply => reply.ok(Explosive),
+            ProbeRequest::PanicError => reply.err(Error::with_data("nope", Explosive)),
             ProbeRequest::BadEvent => {
                 ctx.emit(ProbeEvent::Bad(Unencodable));
                 reply.ok(());

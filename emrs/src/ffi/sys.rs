@@ -17,6 +17,7 @@ pub(crate) type emacs_function =
     unsafe extern "C" fn(env: *mut emacs_env, nargs: isize, args: *mut emacs_value, data: *mut c_void) -> emacs_value;
 
 pub(crate) const FUNCALL_EXIT_RETURN: c_int = 0;
+pub(crate) const FUNCALL_EXIT_SIGNAL: c_int = 1;
 
 #[repr(C)]
 pub(crate) struct emacs_runtime {
@@ -34,7 +35,8 @@ pub(crate) struct emacs_env {
     pub free_global_ref: Unused,
     pub non_local_exit_check: unsafe extern "C" fn(env: *mut emacs_env) -> c_int,
     pub non_local_exit_clear: unsafe extern "C" fn(env: *mut emacs_env),
-    pub non_local_exit_get: Unused,
+    pub non_local_exit_get:
+        unsafe extern "C" fn(env: *mut emacs_env, symbol: *mut emacs_value, data: *mut emacs_value) -> c_int,
     pub non_local_exit_signal: unsafe extern "C" fn(env: *mut emacs_env, symbol: emacs_value, data: emacs_value),
     pub non_local_exit_throw: Unused,
     pub make_function: unsafe extern "C" fn(

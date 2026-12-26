@@ -375,6 +375,28 @@ mod tests {
     }
 
     #[test]
+    fn items_that_go_back_to_the_queue_still_count_against_the_capacity() {
+        let core = Core::new("test", || {});
+        let actor = Actor::<Producer>::spawn(&core, ());
+        let (done, finished) = mpsc::channel();
+        actor.send(Job { n: 20, capacity: 4, done }, Some(1), Mode::Stream).unwrap();
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(20));
+            let fetched = core.fetch(usize::MAX);
+            assert!(items(&fetched) <= 4, "{} items are queued", items(&fetched));
+            std::thread::sleep(Duration::from_millis(20)); // a free slot would be filled now
+            core.put_back(fetched);
+        }
+        let mut total = 0;
+        while finished.try_recv().is_err() {
+            total += items(&core.take(usize::MAX));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        total += items(&core.take(usize::MAX));
+        assert_eq!(total, 20);
+    }
+
+    #[test]
     fn take_respects_max_and_rearms_the_wakeup() {
         let wakes = Arc::new(Mutex::new(0));
         let counter = wakes.clone();

@@ -6,7 +6,7 @@ use super::instance::{AnyActor, State};
 use super::pool::Pool;
 use super::reply::StreamState;
 use crate::error::Error;
-use crate::payload::Payload;
+use crate::payload::{Payload, drop_contained};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -130,17 +130,20 @@ impl Core {
 
     /// Remove up to `max` deliveries in order. Items of cancelled calls are
     /// dropped and do not count. Re-arms the wake-up if deliveries remain.
-    pub(crate) fn take(&self, max: usize) -> Vec<Delivery> {
+    ///
+    /// The items keep their slots in the capacity of their streams. Finish
+    /// with `release` once they are used, or with `put_back` if they are not.
+    pub(crate) fn fetch(&self, max: usize) -> Vec<Delivery> {
         self.wake_pending.store(false, Ordering::SeqCst);
         let mut taken = Vec::new();
         let mut out = self.out.lock().unwrap();
         while taken.len() < max {
             let Some(delivery) = out.pop_front() else { break };
             if let Delivery::Item { stream, discard, .. } = &delivery {
-                if let Some(stream) = stream {
-                    stream.release();
-                }
                 if discard.load(Ordering::SeqCst) {
+                    if let Some(stream) = stream {
+                        stream.release();
+                    }
                     continue;
                 }
             }
@@ -152,6 +155,48 @@ impl Core {
             self.wake();
         }
         taken
+    }
+
+    /// Free the slots that fetched items hold in their streams, so that the
+    /// producers can go on.
+    pub(crate) fn release(&self, deliveries: &[Delivery]) {
+        for delivery in deliveries {
+            if let Delivery::Item { stream: Some(stream), .. } = delivery {
+                stream.release();
+            }
+        }
+    }
+
+    /// Fetch and release in one step.
+    pub(crate) fn take(&self, max: usize) -> Vec<Delivery> {
+        let taken = self.fetch(max);
+        self.release(&taken);
+        taken
+    }
+
+    /// Return fetched deliveries to the front of the queue, in their order,
+    /// and announce them again.
+    pub(crate) fn put_back(&self, deliveries: Vec<Delivery>) {
+        if deliveries.is_empty() {
+            return;
+        }
+        let mut out = self.out.lock().unwrap();
+        for delivery in deliveries.into_iter().rev() {
+            out.push_front(delivery);
+        }
+        drop(out);
+        self.wake();
+    }
+
+    /// Drop deliveries. Their payloads are values of the module author: each
+    /// is dropped on its own, so that a panic in one `Drop` neither escapes
+    /// nor meets a second one, and never while a lock of the runtime is held,
+    /// because a `Drop` may use the runtime.
+    pub(crate) fn dispose(&self, deliveries: Vec<Delivery>) {
+        let panics = deliveries.into_iter().map(drop_contained).filter(|ok| !ok).count();
+        if panics > 0 {
+            self.log(Level::Error, format!("panic while dropping {panics} delivered value(s)"));
+        }
     }
 
     pub(crate) fn next_id(&self) -> u64 {

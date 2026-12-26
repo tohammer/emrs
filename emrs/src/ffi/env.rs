@@ -223,4 +223,43 @@ impl Env {
     pub(crate) fn clear_exit(&self) {
         raw!(self.non_local_exit_clear());
     }
+
+    /// True while a non-local exit is pending.
+    pub(crate) fn exit_pending(&self) -> bool {
+        self.check().is_err()
+    }
+
+    /// Clear a pending signal if `clearable` accepts its symbol. Any other
+    /// exit stays pending, and so does every throw. Returns the symbol of a
+    /// cleared signal.
+    fn clear_signal_if(&self, clearable: impl FnOnce(Value) -> Res<bool>) -> Option<Value> {
+        let (mut symbol, mut data) = (std::ptr::null_mut(), std::ptr::null_mut());
+        if raw!(self.non_local_exit_get(&mut symbol, &mut data)) != sys::FUNCALL_EXIT_SIGNAL {
+            return None;
+        }
+        self.clear_exit();
+        match clearable(Value(symbol)) {
+            Ok(true) => Some(Value(symbol)),
+            Ok(false) => {
+                self.signal(Value(symbol), Value(data));
+                None
+            }
+            // `clearable` left an exit of its own.
+            Err(Exit) => None,
+        }
+    }
+
+    fn is_symbol(&self, value: Value, name: &str) -> Res<bool> {
+        let symbol = self.intern(name)?;
+        Ok(raw!(self.eq(value.0, symbol.0)))
+    }
+
+    /// Clear a pending Lisp error and return the name of its symbol. A quit
+    /// or a throw stays pending: it must reach Emacs.
+    pub(crate) fn clear_error(&self) -> Option<String> {
+        let symbol = self.clear_signal_if(|symbol| {
+            Ok(!self.is_symbol(symbol, "quit")? && !self.is_symbol(symbol, "minibuffer-quit")?)
+        })?;
+        self.symbol_name(symbol).ok()
+    }
 }
