@@ -140,3 +140,218 @@ code.
 
 Not provided; a package can restart a service from `on-exit` today. Revisit
 if several packages end up writing the same restart logic.
+
+## Review of 2026-12-26: runtime and `emrs.el`
+
+Origin: full review of emrs, quarry and emrs-dirdiff, 2026-12-26, at commit
+4b0ee75 (line numbers are of that commit). Not fixed yet; "run" means
+reproduced, "read" means found by reading only. Work from the top.
+
+- **High: `C-g` during a synchronous wait loses deliveries of other calls**
+  (`elisp/emrs.el:239-258`, `:309`; run). `emrs--drain` runs there with
+  `inhibit-quit` nil. A quit that is pending after `drain` fires after the
+  `pop` and before the callback, so that delivery is gone; a quit in another
+  call's callback aborts it halfway. With real `C-g` in a tty, 15 of 60
+  streams ended normally with items missing. `while-no-input` sets the same
+  `quit-flag`. Breaks "callback exactly once". Fix: bind `inhibit-quit`
+  around fetch plus `setf` and around pop plus dispatch, and let the quit
+  act in the wait loop. Tests only use `(signal 'quit)`, never a pending
+  `quit-flag`.
+- **Medium: a timer that waits for an emrs answer during a sync wait hangs
+  Emacs** (`emrs.el:131-134`, `:308-311`; run). `emrs--waiting` stays bound
+  while timers run in `accept-process-output`, so the filter only sets
+  `woken` and the timer's own loop never gets its delivery. ADR 0003 says
+  the delay is at most 0.1 s; correct it. Fix: only record the wake-up for
+  the wait's own `accept-process-output`, or let the filter drain once per
+  turn.
+- **Medium: backpressure is lost while a callback waits**
+  (`emrs.el:248-280`; run). While `dispatching` is set, every wake-up still
+  moves deliveries into the unbounded `pending` list, which
+  `emrs--dispatch-own` walks each turn (quadratic). A 3 s sync call in
+  `on-batch` queued 157,421 items; a 200 ms one during 200,000 events took
+  7.85 s. Fix: while dispatching, the filter only sets `woken`; a nested
+  wait must keep fetching (or it deadlocks with a blocked producer) but
+  should sort only the new batch.
+- **Medium: a quit pending when the module function returns orphans a
+  request or an instance** (`emrs.el:333-335`, `:350-357`; run).
+  `emrs--request` drops its record without cancelling in Rust; `emrs-start`
+  loses the id, so the instance can never be stopped. Fix: cancel in the
+  "not sent" branch; bind `inhibit-quit` around start plus `puthash`.
+- **Medium: a read-only `*emrs-log*` breaks unrelated calls**
+  (`emrs.el:96-109`, `:224`; run). `emrs--log` signals out of the dispatch
+  loop and out of `emrs--protect`. Fix: bind `inhibit-read-only` and never
+  let logging signal.
+- **Medium: dropping an item of a cancelled stream runs user code under the
+  outbound lock** (`emrs/src/runtime/core.rs:136-146`; run). An item whose
+  `Drop` logs deadlocks Emacs; one whose `Drop` panics poisons the mutex for
+  the whole module. Fix: collect the discarded deliveries and drop them
+  after unlocking, under `catch_unwind`.
+- **Low: `emrs-call-sync` fails outside the main Lisp thread**
+  (`emrs.el:125`; run), against spec 6.4: the pipe is locked to the thread
+  that created it. Fix: `(set-process-thread pipe nil)`, or document the
+  limit.
+- **Low: `C-g` does not cancel a sync call made in a callback run by the
+  filter** (run). `inhibit-quit` is t there; docstring, spec 5.2 and
+  `reference.md` promise otherwise. Fix: `with-local-quit` around the wait,
+  or document it.
+- **Low: `Host::stop()` panics after its timeout on a terminated instance**
+  (`emrs/src/testing.rs:219-231`; run), because `exit.take()` consumes the
+  state. By reading, `finish_stream` after `cancel` panics too.
+- **Low: a failed thread start leaves the instance stuck**
+  (`emrs/src/runtime/pool.rs:48-57`, `instance.rs:281-286`; read).
+  `scheduled` stays true with the job queued, and `emrs-start` signals
+  although the instance exists. Fix: handle the spawn error and roll back.
+- **Low: `ctx.stop()` never shows as `stopping`** in `emrs-instance-state`
+  (`instance.rs:160-167`; read), unlike the diagrams in spec 7 and
+  `reference.md`.
+- **Low: exit can wait `emrs-shutdown-timeout` once per module**
+  (`emrs.el:446-451`; read); `reference.md` reads as a total. Fix: one
+  shared deadline.
+- **Low: the grep example fails on one file name that is not UTF-8**
+  (`examples/grep/src/lib.rs:26`; run): the stream ends with an `encode`
+  error. `reference.md` lists `PathBuf` as "multibyte string" without this
+  limit. Fix: document it and use a lossy or bytes path.
+- **Missing tests:** a pending quit during drain and callbacks, bounded
+  `pending` in a nested wait, a waiting timer, and two modules with
+  different emrs versions or protocols in one Emacs (acceptance criterion 6;
+  `examples-test.el` loads two of the same version).
+
+## Review of 2026-12-26: FFI and data conversion
+
+Origin, commit and evidence marks as in the section above.
+
+- **High: one bad error payload destroys a whole drain**
+  (`emrs/src/module.rs:142-150`, `:246`; run). `drain` first takes up to 512
+  deliveries, then converts them. `error_plist` calls `to_lisp` without the
+  `catch_unwind` that `encode()` has, so a panicking `Serialize` in
+  `Error::with_data` loses every delivery taken: callbacks never run, a sync
+  call without a timeout waits forever, and batch Emacs exits. A payload
+  whose `Drop` panics, and (read) any `Fail::Exit` in the middle, do the
+  same. Against spec 5.1 and 6.3. Fix: use `encode()` in `error_plist`, drop
+  payloads under `catch_unwind`, and put unconverted deliveries back at the
+  front on an abort. Test it with calls queued beside the bad one.
+- **Medium: a string that is not valid UTF-8 is silently changed when
+  decoded to `String`** (`emrs/src/ffi/env.rs:178-181`; run): `"\351"`
+  arrives as U+FFFD, so a path names another file. Against spec 8.3. Fix:
+  `String::from_utf8` with a `decode` error in the deserializer; lossy only
+  for `type_name` and `symbol_name`.
+- **Medium: a multibyte string with a raw byte signals the wrong condition**
+  (`env.rs:166-176`; run): `wrong-type-argument unicode-string-p` instead of
+  `emrs-error` of kind `decode`, against spec 5.3 and 9. This is how Emacs
+  holds a Latin-1 file name. Fix: clear that exit in the string and bytes
+  deserializers and return a `DeError`, only for `wrong-type-argument`, so
+  that a quit still propagates.
+- **Medium: non-ASCII field and variant names give keywords Lisp cannot
+  match** (`env.rs:54-57`, `convert/ser.rs:45`; run). The module API's
+  `intern` takes ASCII only. The fake in `fake.rs` hides it. Fix: call the
+  Lisp function `intern` with `make_string` for such names, or reject and
+  document them.
+- **Medium: duplicate alist keys resolve the opposite way from Lisp**
+  (`convert/de.rs`, `MapAccess for Alist`; run). The last entry wins;
+  `alist-get` takes the first, and pushing an override onto the front is a
+  common idiom. A duplicate plist key is an error instead (read). Decide:
+  first wins, or a `decode` error; document it in spec 8.3 and
+  `reference.md`.
+- **Low: serialization has no depth limit** (`convert/ser.rs:41`; run). A
+  value nested 20,000 deep overflows the stack and kills Emacs; decoding
+  stops at 128. Fix: a depth in `Ser` and an `encode` error.
+- **Low: every subprocess of Emacs inherits the wake-up descriptor**
+  (`module.rs:193-207`; run), one per loaded module. Fix: `FD_CLOEXEC` in
+  `attach`.
+- **Low: a wake-up write to a closed pipe kills batch Emacs with SIGPIPE**
+  (`module.rs:50-63`; run). Interactive Emacs ignores the signal. Can make
+  `emrs-test-pipe-loss-is-repaired` flaky. Fix: block SIGPIPE around the
+  write.
+
+## Review of 2026-12-26: installer, `cargo emacs`, workflows
+
+Origin, commit and evidence marks as above.
+
+- **Medium: a local build can install an old library and report success**
+  (`elisp/emrs-install.el:472-490`, `:526-534`; run). With
+  `CARGO_BUILD_TARGET` or `[build] target`, cargo writes to
+  `target/<triple>/release/`, but the installer takes `target/release/`, and
+  stamps the old file as current. With a clean target it blames the crate
+  type. ADR 0009 is wrong for this setting. Fix: take the path from cargo's
+  `compiler-artifact` messages, as `cargo emacs` does; test with the
+  variable set.
+- **Medium: rerunning a failed publish job leaves the release a draft, with
+  a green job** (`.github/workflows/module-release.yml:297-309`; run with a
+  stub `gh`). On the rerun the draft exists, so `created` stays false and
+  `--draft=false` is never called. Fix: mark a draft the workflow made and
+  publish any draft with the mark; an author's draft stays one.
+- **Medium: a download can still prompt and hang a daemon or batch Emacs**
+  (`emrs-install.el:208-269`; run). With `emrs-install-download` at
+  `always`, `url.el` asks for a user name on HTTP 401, and
+  `emrs-install-timeout` does not apply meanwhile. By reading, a bad
+  certificate prompts in a daemon too; batch mode is safe there. Fix: bind
+  `url-request-noninteractive` to `(and (emrs-install--no-prompt-reason) t)`
+  around `url-retrieve`; add a 401 test.
+- **Low: rebuilding with `g` in the build buffer installs nothing** and says
+  nothing (`emrs-install.el:556-598`; run). Fix: keep the build plist
+  buffer-local and refresh `:start`.
+- **Low: `cargo emacs package` can name the wrong platform**
+  (`cargo-emacs/src/main.rs:96-107`, `lib.rs:134-137`; run). A library under
+  a triple without a platform name (`x86_64-apple-darwin`) gets the host's
+  name. Fix: fail in that case.
+- **Low: a redirect from https to http is followed** (`emrs-install.el:208`;
+  read), although registration refuses http. Fix: fail when a `:redirect` of
+  an https URL is not https.
+- **Low: a needless rebuild offer when the build writes `Cargo.lock`**
+  (`emrs-install.el:588`, `:626-661`; run). Fix: compare the lock with the
+  end of the build, or record its hash.
+- **Low: release builds do not pass `--locked`**
+  (`module-release.yml:166-176`; read), so each platform may resolve other
+  dependencies. Fix: pass it when a `Cargo.lock` exists.
+- **Low: `ci.yml` uses moving third-party actions and no `permissions:`**
+  (read); quarry's and emrs-dirdiff's do too. Fix: `contents: read` and
+  pinned commits.
+- **Low: the test scripts ignore `CARGO_TARGET_DIR`** (`tests/run-ert.sh`,
+  `examples/run-examples.sh`; read) and then load an old module or none; the
+  scripts of quarry and emrs-dirdiff too. Fix: pass `--dir
+  "$root/target/emacs"`.
+- **Ideas:** two modules in one repository collide on artifact names and
+  `SHA256SUMS` when the workflow is called twice in one run (support or
+  document it). When a module does not load (glibc too old), suggest the
+  build (`C-u M-x emrs-install-module`), not the same download again.
+
+## Extensions found by comparing the two users
+
+Origin: review of 2026-12-26, from code that quarry and emrs-dirdiff both
+write themselves or work around. Ranked by value. None needs a new protocol
+version as sketched.
+
+- **Latest request wins (Elisp).** For example `(emrs-call-latest SLOT ...)`
+  and `emrs-abandon SLOT`, which cancels without running callbacks. Both
+  users keep serials or `eq` checks because `emrs-cancel` runs `on-end` at
+  once (quarry-consult, quarry-consult-grep, quarry-grep, emrs-dirdiff).
+  Open: who owns the slot; does a killed buffer count.
+- **A test kit.** `emrs-test-wait` (identical in both), public fake calls
+  and instances (quarry's tests use private constructors), and `cargo emacs`
+  printing the matching elisp directory instead of `cargo metadata` plus
+  `sed` in both `run-ert.sh`. Extends "`cargo emacs`: further subcommands".
+  Open: a separate `emrs-test.el`.
+- **A lossless path type,** such as `emrs::LispPath`: multibyte if UTF-8,
+  else unibyte. quarry drops such names, emrs-dirdiff changes them. Open:
+  the decoding rule in Elisp and how raw bytes arrive. Goes with the UTF-8
+  findings above.
+- **Supersede or cancel a task inside a service.** A public child token or
+  task handle, and a `send` that also wakes on it. emrs-dirdiff polls
+  `try_send` every 1 ms to watch two flags; quarry pairs its own flag with
+  the token.
+- **An instance holder:** start when not running, remember why it ended.
+  About 40 lines in quarry, 15 in emrs-dirdiff. A minimal form is a public
+  `emrs-instance-error`. Not the same as "Automatic restart of failed
+  services".
+- **A redraw helper:** minimum interval, skip hidden buffers, redraw on
+  show. Only emrs-dirdiff has it today (about 45 lines). Open: does it
+  belong in emrs.
+- **Publish emrs:** `emrs.el` in a package archive, the crate on crates.io.
+  Both users pin a git commit and require `(emrs "0.2.0")`, which no archive
+  provides. The backlog had only the tool. Open: one package or two for
+  `emrs.el` and `emrs-install.el`.
+- **A version check** that `Cargo.toml`, the `;; Version:` header, the Lisp
+  constant and the module agree, in `cargo emacs package`; both users have
+  the same test for it.
+- **`Address<S>` shareable across threads** (`Sync`, or a documented clone
+  per thread); quarry wraps it in a `Mutex`.
