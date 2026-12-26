@@ -91,7 +91,8 @@ starting ──start ok──► running ──emrs-stop / ctx.stop()──► s
 - `starting`: `start` runs; requests wait.
 - `running`: requests are handled one at a time, in order.
 - `stopping`: requests still waiting are not handled; their calls end with
-  `stopped`. A handler in progress finishes, then `stop` runs.
+  `stopped`. A handler in progress finishes, then `stop` runs. If the system
+  has no thread left to run `stop`, the instance ends `failed` without it.
 - `stopped`, `failed`: open calls end with that kind, then `on-exit` runs.
 - There is no automatic restart; restart from `on-exit` if needed.
 - At Emacs exit, all instances are stopped; Emacs waits up to
@@ -122,7 +123,7 @@ Log lines of services (`ctx.log`) and errors in callbacks go to the buffer
 | `failed` | The instance failed (panic or `start` error) before answering |
 | `decode` | A request or `ARGS` did not fit the Rust type; the message names the path to the value |
 | `encode` | A reply or item could not be converted to Lisp |
-| `protocol` | Version or mode mismatch, unknown service, or internal fault |
+| `protocol` | Version or mode mismatch, unknown service, no thread could be started, or internal fault |
 
 ## Service behaviour
 
@@ -147,7 +148,11 @@ The caller chooses the mode; the service chooses how to answer.
 | `handle` or `stop` | The instance fails; that call ends with `no-reply`, other open calls with `failed`; `on-exit` runs |
 | A spawned task | Logged; the instance keeps running; replies and streams the task held end with `no-reply` |
 
-An event that cannot be converted to Lisp is logged and dropped.
+An event that cannot be converted to Lisp is logged and dropped. If the data
+of an error cannot be converted, `:data` is `nil`.
+
+A task of `ctx.spawn` or a request of `ctx.address()` for which the system has
+no thread left is dropped and logged.
 
 ## Data mapping
 
@@ -158,7 +163,8 @@ serde.
 
 Struct fields and enum variants become keywords in kebab-case:
 `line_number` → `:line-number`, `HTTPServer` → `:http-server`. Names
-changed with `#[serde(rename …)]` are converted the same way.
+changed with `#[serde(rename …)]` are converted the same way. Names need not
+be ASCII: `größe` → `:größe`.
 
 ### Rust to Lisp
 
@@ -182,6 +188,11 @@ changed with `#[serde(rename …)]` are converted the same way.
 
 - `Vec<u8>` without `serde_bytes` is a list of integers.
 - A `None` field is `:field nil` unless `skip_serializing_if` leaves it out.
+- A `PathBuf` that is not UTF-8 is an `encode` error. Send such a path as
+  bytes: Emacs file functions accept the unibyte string. `examples/grep` shows
+  how.
+- Nesting deeper than 256 levels, counting `Some` and newtype structs, is an
+  `encode` error.
 
 ### Lisp to Rust
 
@@ -191,8 +202,8 @@ changed with `#[serde(rename …)]` are converted the same way.
 | integer | integer in range |
 | float | float or integer |
 | `char` | character, or string of length 1 |
-| `String` | string |
-| bytes | unibyte string, or multibyte string as UTF-8 |
+| `String`, `PathBuf` | string that is valid UTF-8 |
+| bytes | unibyte string, or multibyte string without raw bytes, as UTF-8 |
 | `Option<T>` | `nil` is `None`, anything else `Some` |
 | unit | `nil` |
 | sequence, tuple | proper list or vector; tuples check the length |
@@ -200,6 +211,9 @@ changed with `#[serde(rename …)]` are converted the same way.
 | struct | plist with keyword keys; unknown and missing keys follow the type's serde attributes |
 | enum | list headed by the variant keyword; a bare keyword for a unit variant |
 
+- A string that is not valid UTF-8 is a `decode` error; a unibyte string that
+  holds UTF-8 is accepted. A Latin-1 file name such as `"caf\351"` is not
+  UTF-8: take it as bytes, and pass a unibyte string.
 - Dotted and circular lists, and nesting deeper than 128 levels, are
   `decode` errors.
 - Self-describing types (`serde_json::Value`, untagged and internally or
