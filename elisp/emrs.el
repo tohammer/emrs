@@ -138,6 +138,20 @@ callback quits nevertheless, leave the quit pending for its caller."
      (ignore-errors
        (display-warning 'emrs (format "Error in %s: %S" what err) :error)))))
 
+(defvar emrs--clock (cons 0 0)
+  "The last value of `emrs--time' and what it is ahead of the system clock.")
+
+(defun emrs--time ()
+  "Return a time in seconds that, unlike `float-time', never goes back.
+Only differences between two values mean something.  When the system clock
+is set back, the time since the last call counts as nothing.  When it is
+set forward, this time jumps as well; that looks like a long pause."
+  (let ((time (+ (float-time) (cdr emrs--clock))))
+    (when (< time (car emrs--clock))
+      (cl-incf (cdr emrs--clock) (- (car emrs--clock) time))
+      (setq time (car emrs--clock)))
+    (setcar emrs--clock time)))
+
 (defun emrs--mtime (file)
   "Return the modification time of FILE, or nil."
   (and file (file-attribute-modification-time (file-attributes file))))
@@ -420,7 +434,7 @@ makes the wait signal `quit' and stays pending for the code outside."
          (inhibit-quit t)
          (call (let ((inhibit-quit (not may-quit))) (funcall start)))
          (m (emrs-instance-module (emrs-call-instance call)))
-         (now (float-time))
+         (now (emrs--time))
          (deadline (and timeout (+ now timeout)))
          ;; Used inside a callback only: when the last answer came, the
          ;; number of stream items queued since, whether the module had more
@@ -433,7 +447,7 @@ makes the wait signal `quit' and stays pending for the code outside."
          (fetch (lambda ()
                   (pcase-let ((`(,awaited ,items ,more ,stream)
                                (emrs--drain-awaited m call ahead)))
-                    (setq now (float-time) full more ahead stream)
+                    (setq now (emrs--time) full more ahead stream)
                     (cond (awaited (setq progress now piled 0))
                           ((> items 0)
                            (cl-incf piled items)
@@ -458,7 +472,7 @@ makes the wait signal `quit' and stays pending for the code outside."
           (while (progn
                    (cond ((not (emrs--module-dispatching m))
                           (let ((inhibit-quit (not may-quit))) (emrs--drain m))
-                          (setq now (float-time)))
+                          (setq now (emrs--time)))
                          ((or (<= resume now) (and deadline (<= deadline now)))
                           (funcall fetch)))
                    (not (funcall finished-p)))
@@ -474,7 +488,7 @@ makes the wait signal `quit' and stays pending for the code outside."
             ;; During a pause at most one wake-up comes, so this sleeps.
             (funcall accept (min (if (< now resume) (- resume now) 0.1)
                                  (if deadline (- deadline now) 0.1)))
-            (setq now (float-time)))
+            (setq now (emrs--time)))
           (setq returned t))
       (unless returned
         (setf (emrs-call-callback call) nil

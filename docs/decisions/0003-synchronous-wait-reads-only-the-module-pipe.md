@@ -88,6 +88,10 @@ than the stream's. A handler that was still sending could not have done that.
 At the deadline the wait makes up to ten more fetches while they are full,
 because a pause may have kept an answer waiting that came in time.
 
+Deadline and pauses use `emrs--time`, which never goes back. Emacs Lisp offers
+no monotonic clock, and with `float-time` a system clock set back by N seconds
+prolonged them by N seconds.
+
 A quit is looked for on every turn. Where the caller allows quitting, also in a
 callback through `with-local-quit` or `while-no-input`, Emacs processes it as
 usual: a throw to `while-no-input` for input, otherwise one `quit`. Otherwise,
@@ -99,6 +103,10 @@ outside.
 - A timeout is exceeded by at most one drain of `emrs-drain-max` deliveries
   and their callbacks; inside a callback, by at most eleven such drains without
   the callbacks.
+- If the system clock is set forward during a wait, a timeout comes early by as
+  much. This looks the same as a long timer or a suspended machine. Timers and
+  the sleep inside `accept-process-output` belong to Emacs and follow the
+  system clock.
 - Process output of other packages is not handled during a synchronous wait.
   A callback or timer that needs it must not be run from inside one.
 - Code that runs from a timer or sentinel during the wait and itself waits for
