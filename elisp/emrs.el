@@ -426,15 +426,19 @@ have kept an answer waiting that came in time.  Stop when FINISHED-P
 returns non-nil.
 
 Small fetches do not tell when they are past what was queued at the
-deadline, because the producers go on between them.  If there is more than
-5,000 deliveries, and those are stream items only, the capacities limit
-the rest, so fetch that at once.  Nothing limits events, but the time does."
+deadline, because the producers go on between them.  So as long as a fetch
+brings stream items only, which their capacities limit, the next one takes
+twice as many.  Nothing limits events; with other deliveries among the
+items, the search ends after 0.5 s."
   (let ((end (+ (emrs--time) 0.5)) (max 5000) (more t))
     (while more
-      (pcase-let ((`(,_ ,items ,full ,_) (emrs--drain-awaited m call nil max)))
-        (setq more (and full (not (funcall finished-p)) (< (emrs--time) end)))
-        (when (= items max)
-          (setq max 100000000))))))
+      (pcase-let* ((`(,_ ,items ,full ,_) (emrs--drain-awaited m call nil max))
+                   (items-only (= items max)))
+        (setq more (and full
+                        (not (funcall finished-p))
+                        (or items-only (< (emrs--time) end))))
+        (when items-only
+          (setq max (* 2 max)))))))
 
 (defun emrs--wait (start timeout finished-p message)
   "Call START, which sends a request, and wait for the call it returns.
