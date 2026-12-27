@@ -859,6 +859,40 @@ items arrive in order in the end."
        4096)
       (should (equal reply 2000)))))
 
+;; A pause delays only the next fetch, so the answer is still in the module
+;; at the deadline, behind up to as many items as the stream's capacity.
+(ert-deftest emrs-test-answer-behind-many-items-at-the-timeout ()
+  (emrs-test--with-instance (slow "probe" :ok)
+    (dolist (capacity '(8192 16384))
+      (let ((reply nil))
+        (emrs-test--pending-after
+         (lambda (_inst)
+           (setq reply (condition-case err
+                           (emrs-call-sync slow '(:slow 1000) 1.2)
+                         (emrs-error (cdr err)))))
+         capacity)
+        (should (equal reply 1000))))))
+
+;; No capacity limits events, so there may be too many to look at them all.
+;; With module assertions, fetching these at once would take minutes.
+(ert-deftest emrs-test-timeout-beside-an-event-flood-in-a-callback ()
+  (emrs-test--with-instance (slow "probe" :ok)
+    (let ((events nil) (kind nil) (elapsed nil))
+      (emrs-test--with-instance (inst "probe" :ok
+                                      :on-event (lambda (_i event) (push (cadr event) events)))
+        (emrs-call slow '(:echo "outer")
+                   (lambda (_reply _err)
+                     (emrs-send inst '(:emit 100000))
+                     (let ((start (float-time)))
+                       (setq kind (car (emrs-test--error
+                                        (lambda () (emrs-call-sync slow '(:slow 3000) 0.5))))
+                             elapsed (- (float-time) start)))))
+        (should (emrs-test--wait (lambda () elapsed) 20))
+        (should (eq kind 'timeout))
+        (should (< elapsed 2.5))
+        (should (emrs-test--wait (lambda () (= (length events) 100000)) 60))
+        (should (equal (nreverse events) (number-sequence 0 99999)))))))
+
 (ert-deftest emrs-test-cancelled-stream-does-not-end-backpressure ()
   ;; The answer of INST is behind a stream of its handler, so the wait may
   ;; not pause for long, until a timer cancels that stream.
