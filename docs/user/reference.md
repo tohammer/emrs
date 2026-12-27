@@ -228,9 +228,10 @@ be ASCII: `größe` → `:größe`.
   UTF-8: take it as bytes, and pass a unibyte string.
 - If an alist has a key more than once, the first entry counts, as with
   `alist-get`. The values of the later ones are not checked, their keys are.
-  Keys are the same if they give the same Rust key. Keys that become the same
-  only inside a compound key, or through a `Deserialize` or `Eq` of your own,
-  are not recognised: a `HashMap` or `BTreeMap` then keeps the last value.
+  Keys are the same if they give the same Rust key. This is not always
+  recognised if the key type is compound (a sequence, map, struct or enum with
+  data) or has a `Deserialize` or `Eq` of your own: a `HashMap` or `BTreeMap`
+  then keeps the last value.
 - A duplicate key in a plist read as a struct is a `decode` error.
 - Dotted and circular lists, and nesting deeper than 128 levels, are
   `decode` errors.
