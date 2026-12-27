@@ -161,6 +161,10 @@ decision or were found while fixing.
   handler is still sending, and Lisp can fetch for one instance only, so
   that other producers stay blocked. This changes the module interface
   and needs a spec. No known user calls synchronously from a callback.
+- **To decide: a plist read as a map keeps the last duplicate**
+  (`emrs/src/convert/de.rs`, about line 334). `(:k 1 :k 2)` as
+  `serde_json::Value` gives 2, but `plist-get` gives 1. Recommended: the first
+  wins, as for alists.
 - **Two modules in one repository** collide on artifact names and
   `SHA256SUMS` when the release workflow is called twice in one run.
   Support or document it.
