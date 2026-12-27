@@ -993,16 +993,20 @@ Return its value and the seconds it really took.  Without an argument,
 
 (ert-deftest emrs-test-call-sync-in-a-callback-notices-the-answer-at-once ()
   (emrs-test--with-instance (inst "probe" :ok)
-    (let ((times nil))
-      (dotimes (i 3)
-        (emrs-call inst '(:echo "outer")
-                   (lambda (_reply _err)
-                     (let ((start (float-time)))
-                       (emrs-call-sync inst '(:slow 500) 5)
-                       (push (- (float-time) start) times))))
-        (should (emrs-test--wait (lambda () (= (length times) (1+ i))))))
-      ;; The best of three, so that a busy machine does not matter.
-      (should (< (apply #'min times) 0.53)))))
+    (cl-flet ((seconds ()
+                (let ((start (float-time)))
+                  (emrs-call-sync inst '(:slow 1000) 10)
+                  (- (float-time) start))))
+      ;; Compared with a wait outside a callback, because the handler's sleep
+      ;; itself can take longer.  A wait that notices the answer late takes
+      ;; 0.1 s more in every round; a busy machine does so in some.
+      (should
+       (cl-loop repeat 5
+                thereis (let ((outside (seconds)) (inside nil))
+                          (emrs-call inst '(:echo "outer")
+                                     (lambda (_reply _err) (setq inside (seconds))))
+                          (should (emrs-test--wait (lambda () inside) 10))
+                          (< (- inside outside) 0.05)))))))
 
 (ert-deftest emrs-test-call-sync-in-another-thread ()
   (skip-unless (featurep 'threads))
