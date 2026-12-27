@@ -374,6 +374,9 @@ last value as the argument AHEAD."
   (let* ((inhibit-quit t)
          (new (emrs--take m))
          (count 0) (items 0) (awaited nil) (rest nil))
+    ;; Of a cancelled stream comes nothing any more, not even its end.
+    (when (and ahead (emrs-call-done ahead))
+      (setq ahead nil))
     (dolist (delivery new)
       (if (eq (aref delivery 0) 'items)
           (cl-incf items (length (aref delivery 3)))

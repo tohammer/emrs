@@ -859,6 +859,20 @@ items arrive in order in the end."
        4096)
       (should (equal reply 2000)))))
 
+(ert-deftest emrs-test-cancelled-stream-does-not-end-backpressure ()
+  ;; The answer of INST is behind a stream of its handler, so the wait may
+  ;; not pause for long, until a timer cancels that stream.
+  (emrs-test--with-instance (inst "probe" :ok)
+    (let ((timer nil))
+      (should (< (emrs-test--pending-after
+                  (lambda (_other)
+                    (let ((call (emrs-call-stream inst '(:count-in-handler :n 100000000 :capacity 64))))
+                      (setq timer (run-at-time 0.05 nil #'emrs-cancel call))
+                      (should (= (emrs-call-sync inst '(:slow 2000) 20) 2000))))
+                  64)
+                 35000))
+      (should timer))))
+
 (defun emrs-test--with-clock-set-back (function)
   "Call FUNCTION while the clock goes back by 5 s after 0.1 s.
 Return its value and the seconds it really took.  Without an argument,
