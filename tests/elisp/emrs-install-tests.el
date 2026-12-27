@@ -419,11 +419,15 @@ BINDINGS is (URL) naming the variable for the base URL of the server."
         (should (string-match-p "404" (nth 2 err))))
       (should-not (emrs-install-test--http-leftovers processes buffers)))))
 
+(require 'url-util)
+
 (defun emrs-install-test--fetch-401 ()
   "Fetch from a server that answers 401.
-Return (ERROR ASKED NSM), the error data, how often the user was asked for
-a name or a password, and `nsm-noninteractive' while the request ran."
+Return (ERROR ASKED NSM), the error data, how often url.el was about to
+ask for a name or a password, and `nsm-noninteractive' while the request
+ran."
   (let ((asked 0) (nsm nil)
+        (interactive-p (symbol-function 'url-interactive-p))
         (auth-sources nil)
         (url-http-real-basic-auth-storage nil))
     (emrs-install-test--with-server (url)
@@ -433,10 +437,12 @@ a name or a password, and `nsm-noninteractive' while the request ran."
            proc (concat "HTTP/1.1 401 Unauthorized\r\n"
                         "WWW-Authenticate: Basic realm=\"r\"\r\n"
                         "Content-Length: 0\r\nConnection: close\r\n\r\n")))
-      (cl-letf (((symbol-function 'read-string)
-                 (lambda (&rest _) (cl-incf asked) "user"))
-                ((symbol-function 'read-passwd)
-                 (lambda (&rest _) (cl-incf asked) "password")))
+      ;; Not `read-string': compiled code calls that primitive directly where
+      ;; Emacs cannot build a trampoline, as on Windows without libgccjit.
+      (cl-letf (((symbol-function 'url-interactive-p)
+                 (lambda ()
+                   (when (funcall interactive-p) (cl-incf asked))
+                   nil)))
         (let* ((emrs-install-timeout 10)
                (err (should-error (emrs-install--fetch (concat url "f"))
                                   :type 'emrs-install--fetch-failed)))
@@ -456,7 +462,7 @@ a name or a password, and `nsm-noninteractive' while the request ran."
   ;; A client's frame can answer.
   (emrs-install-test--with-terminal "/dev/pts/1"
     (pcase-let ((`(,_err ,asked ,nsm) (emrs-install-test--fetch-401)))
-      (should (equal asked 2))
+      (should (> asked 0))
       (should-not nsm))))
 
 (ert-deftest emrs-install-test-other-scheme-fails ()
