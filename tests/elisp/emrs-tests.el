@@ -859,6 +859,93 @@ items arrive in order in the end."
        4096)
       (should (equal reply 2000)))))
 
+;; A pause delays only the next fetch, so the answer is still in the module
+;; at the deadline, behind up to as many items as the stream's capacity.
+(ert-deftest emrs-test-answer-behind-many-items-at-the-timeout ()
+  (emrs-test--with-instance (slow "probe" :ok)
+    (dolist (capacity '(8192 16384))
+      (let ((reply nil))
+        (emrs-test--pending-after
+         (lambda (_inst)
+           (setq reply (condition-case err
+                           (emrs-call-sync slow '(:slow 1000) 1.2)
+                         (emrs-error (cdr err)))))
+         capacity)
+        (should (equal reply 1000))))))
+
+;; No capacity limits events, so there may be too many to look at them all.
+;; With module assertions, fetching these at once would take minutes.
+(ert-deftest emrs-test-timeout-beside-an-event-flood-in-a-callback ()
+  (emrs-test--with-instance (slow "probe" :ok)
+    (let ((events nil) (kind nil) (elapsed nil))
+      (emrs-test--with-instance (inst "probe" :ok
+                                      :on-event (lambda (_i event) (push (cadr event) events)))
+        (emrs-call slow '(:echo "outer")
+                   (lambda (_reply _err)
+                     (emrs-send inst '(:emit 100000))
+                     (let ((start (float-time)))
+                       (setq kind (car (emrs-test--error
+                                        (lambda () (emrs-call-sync slow '(:slow 3000) 0.5))))
+                             elapsed (- (float-time) start)))))
+        (should (emrs-test--wait (lambda () elapsed) 20))
+        (should (eq kind 'timeout))
+        (should (< elapsed 2.5))
+        (should (emrs-test--wait (lambda () (= (length events) 100000)) 60))
+        (should (equal (nreverse events) (number-sequence 0 99999)))))))
+
+(ert-deftest emrs-test-cancelled-stream-does-not-end-backpressure ()
+  ;; The answer of INST is behind a stream of its handler, so the wait may
+  ;; not pause for long, until a timer cancels that stream.
+  (emrs-test--with-instance (inst "probe" :ok)
+    (let ((timer nil))
+      (should (< (emrs-test--pending-after
+                  (lambda (_other)
+                    (let ((call (emrs-call-stream inst '(:count-in-handler :n 100000000 :capacity 64))))
+                      (setq timer (run-at-time 0.05 nil #'emrs-cancel call))
+                      (should (= (emrs-call-sync inst '(:slow 2000) 20) 2000))))
+                  64)
+                 35000))
+      (should timer))))
+
+(defun emrs-test--with-clock-set-back (function)
+  "Call FUNCTION while the clock goes back by 5 s after 0.1 s.
+Return its value and the seconds it really took.  Without an argument,
+`float-time' tells the time of the clock that goes back."
+  (let* ((start nil)
+         (elapsed (lambda () (float-time (time-subtract nil start))))
+         (set-back (lambda (original &rest args)
+                     (if args
+                         (apply original args)
+                       (- (funcall original) (if (> (funcall elapsed) 0.1) 5 0))))))
+    (advice-add 'float-time :around set-back)
+    (unwind-protect
+        ;; Advising a primitive may take longer than 0.1 s.
+        (let ((value (progn (setq start (current-time)) (funcall function))))
+          (list value (funcall elapsed)))
+      (advice-remove 'float-time set-back))))
+
+(ert-deftest emrs-test-clock-set-back-during-a-wait ()
+  (dolist (in-callback '(nil t))
+    ;; Each case is (MILLISECONDS TIMEOUT RESULT SECONDS).
+    (dolist (case '((300 nil 300 0.3) (1500 0.5 timeout 0.5)))
+      ;; An instance that timed out is still busy, so take a new one.
+      (emrs-test--with-instance (inst "probe" :ok)
+        (pcase-let* ((`(,milliseconds ,timeout ,expected ,seconds) case)
+                     (result nil)
+                     (wait (lambda (&rest _)
+                             (setq result
+                                   (emrs-test--with-clock-set-back
+                                    (lambda ()
+                                      (condition-case err
+                                          (emrs-call-sync inst (list :slow milliseconds) timeout)
+                                        (emrs-error (cadr err)))))))))
+          (if in-callback
+              ;; Beside a stream that makes the wait pause.
+              (emrs-test--pending-after wait 1024)
+            (funcall wait))
+          (should (equal (car result) expected))
+          (should (<= seconds (cadr result) (+ seconds 0.5))))))))
+
 (ert-deftest emrs-test-call-sync-behind-a-stream-of-the-handler ()
   ;; The answer comes only when the handler has sent the whole stream.
   (emrs-test--with-instance (inst "probe" :ok)

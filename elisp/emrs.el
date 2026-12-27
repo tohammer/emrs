@@ -34,7 +34,9 @@
 (defcustom emrs-drain-max 512
   "Maximum number of deliveries converted to Lisp in one drain.
 Emacs returns to its command loop between drains, so a lower value
-keeps Emacs more responsive under load at some cost in throughput."
+keeps Emacs more responsive under load at some cost in throughput.
+A synchronous call in a callback that times out exceeds this limit in the
+end, to look for its answer."
   :type 'natnum)
 
 (defcustom emrs-shutdown-timeout 0.5
@@ -137,6 +139,20 @@ callback quits nevertheless, leave the quit pending for its caller."
      (emrs--log "error in %s: %S" what err)
      (ignore-errors
        (display-warning 'emrs (format "Error in %s: %S" what err) :error)))))
+
+(defvar emrs--clock (cons 0 0)
+  "The last value of `emrs--time' and what it is ahead of the system clock.")
+
+(defun emrs--time ()
+  "Return a time in seconds that, unlike `float-time', never goes back.
+Only differences between two values mean something.  When the system clock
+is set back, the time since the last call counts as nothing.  When it is
+set forward, this time jumps as well; that looks like a long pause."
+  (let ((time (+ (float-time) (cdr emrs--clock))))
+    (when (< time (car emrs--clock))
+      (cl-incf (cdr emrs--clock) (- (car emrs--clock) time))
+      (setq time (car emrs--clock)))
+    (setcar emrs--clock time)))
 
 (defun emrs--mtime (file)
   "Return the modification time of FILE, or nil."
@@ -276,15 +292,16 @@ Keys: :protocol :emrs :module :version :services :target."
         (emrs--protect "on-batch" f payload)))
      ((eq kind 'end) (emrs--complete call (car payload) (cdr payload))))))
 
-(defun emrs--take (m)
+(defun emrs--take (m &optional max)
   "Remove the next deliveries from the queue of module M and return them.
+These are at most MAX, by default `emrs-drain-max'.
 The caller must inhibit quitting until it has stored them: the module
 has forgotten them, so a quit would lose them."
   (when-let* ((timer (emrs--module-timer m)))
     (cancel-timer timer)
     (setf (emrs--module-timer m) nil))
   (setf (emrs--module-woken m) nil)
-  (funcall (emrs--fn (emrs--module-name m) 'drain) emrs-drain-max))
+  (funcall (emrs--fn (emrs--module-name m) 'drain) (or max emrs-drain-max)))
 
 (defun emrs--enqueue (m deliveries)
   "Append the list DELIVERIES to the Lisp queue of module M."
@@ -346,8 +363,9 @@ instance has handled a later request than STREAM, it must be a task."
          (< (emrs-call-id stream) (emrs-call-id call))
          (<= (emrs-instance-handled inst) (emrs-call-id stream)))))
 
-(defun emrs--drain-awaited (m call ahead)
+(defun emrs--drain-awaited (m call ahead &optional max)
   "Fetch deliveries of module M, but dispatch only those of awaited calls.
+Fetch at most MAX, by default `emrs-drain-max'.
 Used by the synchronous wait for CALL inside a callback, where the dispatch
 loop is suspended.  The rest is queued for that loop.  That includes the
 answers of other synchronous waits, which this one may have interrupted.
@@ -358,8 +376,11 @@ if the module probably has more to fetch at once.  AHEAD is a stream that
 is still being sent and that CALL may have to wait for, or nil; pass the
 last value as the argument AHEAD."
   (let* ((inhibit-quit t)
-         (new (emrs--take m))
+         (new (emrs--take m max))
          (count 0) (items 0) (awaited nil) (rest nil))
+    ;; Of a cancelled stream comes nothing any more, not even its end.
+    (when (and ahead (emrs-call-done ahead))
+      (setq ahead nil))
     (dolist (delivery new)
       (if (eq (aref delivery 0) 'items)
           (cl-incf items (length (aref delivery 3)))
@@ -382,7 +403,7 @@ last value as the argument AHEAD."
     (emrs--enqueue m (nreverse rest))
     (dolist (delivery (nreverse awaited))
       (emrs--dispatch m delivery))
-    (list (and awaited t) items (>= count (max 1 emrs-drain-max)) ahead)))
+    (list (and awaited t) items (>= count (max 1 (or max emrs-drain-max))) ahead)))
 
 (defun emrs--pause (items piled idle)
   "Return the seconds until the next fetch of a wait inside a callback.
@@ -397,6 +418,23 @@ items in 3 s.  IDLE is the time without an answer, or 0 if a pause would
 hold up the answer itself; the pause is at least a tenth of it."
   (min 0.1 (max (* 0.1 idle)
                 (* 1e-9 items (max 0 (- piled 5000))))))
+
+(defun emrs--drain-late (m call finished-p)
+  "Look for the answer of CALL among all that module M has queued now.
+Used at the deadline of a synchronous wait inside a callback.  A pause may
+have kept an answer waiting that came in time.  Stop when FINISHED-P
+returns non-nil.
+
+Small fetches do not tell when they are past what was queued at the
+deadline, because the producers go on between them.  If there is more than
+5,000 deliveries, and those are stream items only, the capacities limit
+the rest, so fetch that at once.  Nothing limits events, but the time does."
+  (let ((end (+ (emrs--time) 0.5)) (max 5000) (more t))
+    (while more
+      (pcase-let ((`(,_ ,items ,full ,_) (emrs--drain-awaited m call nil max)))
+        (setq more (and full (not (funcall finished-p)) (< (emrs--time) end)))
+        (when (= items max)
+          (setq max 100000000))))))
 
 (defun emrs--wait (start timeout finished-p message)
   "Call START, which sends a request, and wait for the call it returns.
@@ -420,20 +458,17 @@ makes the wait signal `quit' and stays pending for the code outside."
          (inhibit-quit t)
          (call (let ((inhibit-quit (not may-quit))) (funcall start)))
          (m (emrs-instance-module (emrs-call-instance call)))
-         (now (float-time))
+         (now (emrs--time))
          (deadline (and timeout (+ now timeout)))
          ;; Used inside a callback only: when the last answer came, the
-         ;; number of stream items queued since, whether the module had more
-         ;; to fetch, a stream that the answer may have to wait for, and when
-         ;; to fetch again.
-         (progress now) (piled 0) (full nil) (ahead nil) (resume now)
-         ;; The number of fetches allowed after the deadline.
-         (late 10)
+         ;; number of stream items queued since, a stream that the answer
+         ;; may have to wait for, and when to fetch again.
+         (progress now) (piled 0) (ahead nil) (resume now)
          (returned nil)
          (fetch (lambda ()
-                  (pcase-let ((`(,awaited ,items ,more ,stream)
+                  (pcase-let ((`(,awaited ,items ,full ,stream)
                                (emrs--drain-awaited m call ahead)))
-                    (setq now (float-time) full more ahead stream)
+                    (setq now (emrs--time) ahead stream)
                     (cond (awaited (setq progress now piled 0))
                           ((> items 0)
                            (cl-incf piled items)
@@ -458,23 +493,22 @@ makes the wait signal `quit' and stays pending for the code outside."
           (while (progn
                    (cond ((not (emrs--module-dispatching m))
                           (let ((inhibit-quit (not may-quit))) (emrs--drain m))
-                          (setq now (float-time)))
-                         ((or (<= resume now) (and deadline (<= deadline now)))
-                          (funcall fetch)))
+                          (setq now (emrs--time)))
+                         ((<= resume now) (funcall fetch)))
                    (not (funcall finished-p)))
             (let ((inhibit-quit (not may-quit)))
               (emrs--quit-if-pending))
             (when (and quit-flag emrs--in-callback)
               (signal 'quit nil))
-            ;; A pause may have kept an answer waiting that came in time, so
-            ;; look at some more of what is queued before giving up.
-            (when (and deadline (<= deadline now)
-                       (not (and full (<= 0 (cl-decf late)))))
-              (emrs--signal (emrs--err 'timeout message)))
+            (when (and deadline (<= deadline now))
+              (when (emrs--module-dispatching m)
+                (emrs--drain-late m call finished-p))
+              (unless (funcall finished-p)
+                (emrs--signal (emrs--err 'timeout message))))
             ;; During a pause at most one wake-up comes, so this sleeps.
             (funcall accept (min (if (< now resume) (- resume now) 0.1)
                                  (if deadline (- deadline now) 0.1)))
-            (setq now (float-time)))
+            (setq now (emrs--time)))
           (setq returned t))
       (unless returned
         (setf (emrs-call-callback call) nil
