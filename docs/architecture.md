@@ -27,11 +27,11 @@ Emacs.
 | Component | Responsibility | Depends on |
 |---|---|---|
 | `emrs/src/ffi/` (`sys.rs`, `env.rs`) | Private hand-written bindings to the Emacs module API. `env.rs` checks for non-local exits after every call that can raise one | Emacs module ABI |
-| `emrs/src/ffi/fake.rs` | Fake Emacs environment so the conversion code can be unit-tested under `cargo test` | `ffi` |
+| `emrs/src/ffi/fake.rs` | Fake Emacs environment so the conversion code and `drain` can be unit-tested under `cargo test`. It copies the limits of Emacs that matter, such as an `intern` that takes ASCII only | `ffi` |
 | `emrs/src/convert/` (`ser.rs`, `de.rs`) | `serde` serializer and deserializer that work directly on Lisp values (keyword-headed lists, plists) | `ffi`, `names` |
 | `emrs/src/names.rs` | Converts Rust identifiers to Lisp keyword names | — |
 | `emrs/src/runtime/` | Elastic thread pool (`pool.rs`), cancellation tokens (`cancel.rs`), outbound FIFO and instance table (`core.rs`), instance lifecycle (`instance.rs`), replies and bounded streams (`reply.rs`) | `payload`, `error` |
-| `emrs/src/crt.rs` | Writes and closes the wake-up descriptor in the C runtime that owns it; on Windows reads it from the import table of `emacs.exe` (ADR 0001) | `libc`, Windows `kernel32` |
+| `emrs/src/crt.rs` | Writes and closes the wake-up descriptor in the C runtime that owns it; on Windows reads it from the import table of `emacs.exe` (ADR 0001). On Unix sets close-on-exec and keeps a write to a closed pipe from raising `SIGPIPE` | `libc`, Windows `kernel32` |
 | `emrs/src/module.rs` | The eight protocol functions and the `module!` macro; wraps every body in `catch_unwind` | `ffi`, `convert`, `runtime` |
 | `emrs/src/testing.rs` | Host for testing services without Emacs | `runtime` |
 | `elisp/emrs.el` | Loads modules and checks their protocol version, owns the wake-up pipe process, drains deliveries and dispatches them to callbacks; public API `emrs-send`, `emrs-call`, `emrs-call-sync`, `emrs-call-stream`, `emrs-call-stream-sync`, `emrs-stop` | module protocol |
@@ -69,21 +69,39 @@ Emacs.
   deliveries to Lisp values. If the FIFO is still not empty, `drain` re-arms
   the wake-up so that Emacs returns to its command loop between batches.
   Consecutive items of one stream are merged into a single `items` delivery.
+  The deliveries stay in Rust until the list is complete; a quit puts them back
+  at the front of the FIFO. A value that panics or signals a Lisp error while
+  it is converted fails alone.
 - **Synchronous wait.** `emrs-call-sync` and `emrs-call-stream-sync` loop
   over drain, check and `accept-process-output` on the module's pipe only
   (JUST-THIS-ONE `t`), in slices of at most 0.1 s. The filters of other
   processes do not run; timers do. During that call the pipe filter records
   the wake-up and does not drain, so every wake-up returns control to the
-  loop, which tests completion and the deadline (ADR 0003).
+  loop, which tests completion and the deadline. A short timer drains instead
+  if a timer or sentinel that waits itself holds the loop up (ADR 0003).
+- **Quitting.** A delivery is taken from the Lisp queue and dispatched with
+  `inhibit-quit` bound, so a quit neither loses a delivery nor aborts a
+  callback it was not meant for. The dispatch loop checks
+  `quit-flag` between deliveries, stops, and lets a timer continue. A
+  synchronous wait looks at `quit-flag` on every turn. Where its caller allows
+  quitting, Emacs processes the quit, or the throw to `while-no-input`.
+  Otherwise, inside a callback, the wait signals `quit` itself; the dispatch
+  loop then leaves the quit pending for the code outside.
 - **Backpressure.** Each stream has a capacity. `send` blocks the producer
   once that many items are in flight, and an item stops counting when `drain`
-  converts it. Emacs → Rust queues are unbounded.
+  has converted it. Therefore nothing is fetched while a callback runs. A
+  synchronous wait inside a callback has to fetch; it pauses between fetches,
+  the longer the more items it has piled up in Lisp, except as long as its
+  answer may be behind a short stream of the handler (ADR 0003). Emacs → Rust
+  queues are unbounded.
 - **Lifetimes.** Lisp values exist only inside one module function call on
   the Emacs thread. The runtime holds no global references, user-ptrs or
   finalizers.
 - **Instance lifecycle.** An instance moves from starting to running, then to
   stopping, and ends stopped or failed. Every open call is completed, and
-  `on-exit` runs once. A panic fails only its instance.
+  `on-exit` runs once. A panic fails only its instance. The pool starts a
+  thread before it queues the job, so a failed thread start leaves no instance
+  waiting for a job that never runs.
 
 ## Lessons
 
@@ -92,6 +110,12 @@ Emacs.
   drains makes the module produce the next wake-up, so one call asked for
   0.1 s lasted up to 1.6 s on the CI runners and timeouts of the synchronous
   calls overshot by seconds (ADR 0003).
+- A module function returns with a pending quit unless `inhibit-quit` is
+  bound: Emacs checks `quit-flag` after the call, and its result is lost
+  although its effect is not. `emrs.el` therefore binds `inhibit-quit` around
+  `start`, `cancel`, `stop` and `drain`, and cancels the request after a quit
+  in `send`. Tests need a pending `quit-flag` to show this;
+  `(signal 'quit nil)` does not.
 - Before Emacs 31, `process-adaptive-read-buffering` delays reading after
   one-byte reads by up to 50 ms. That would throttle every stream, so the
   wake-up pipe is created with the option bound to nil.
@@ -118,4 +142,11 @@ Emacs.
   alive by default. `emrs-install.el` therefore waits on `url-retrieve`
   itself and binds `url-http-attempt-keepalives` to nil.
 - `copy_string_contents` returns the raw bytes of unibyte strings, including
-  bytes above 127. No fallback is needed.
+  bytes above 127. For a multibyte string with raw bytes it signals
+  `wrong-type-argument`, which the string decoder turns into a `decode` error.
+- `intern` of the module API takes ASCII only and silently makes another symbol
+  of other names; `env.rs` uses the Lisp function for them.
+- Values of the module author run code when they are converted and when they
+  are dropped. Neither may happen under a runtime lock or without
+  `catch_unwind`, and values are dropped one at a time: two panicking `Drop`
+  impls in one `Vec` abort the process.

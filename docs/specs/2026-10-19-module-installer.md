@@ -88,9 +88,11 @@ or containing `..` (it becomes a directory name), and for an `http://` URL.
 - A module of a version lives at
   `<directory>/<module>/<version>/<module>-module<module-file-suffix>`
   (ADR 0006).
-- A locally built module has a file `built-from` next to it with two
-  lines: the absolute path of the checkout and the directory of the built
-  package (different in a workspace). A downloaded one has none. The marker
+- A locally built module has a file `built-from` next to it with three
+  lines: the absolute path of the checkout, the directory of the built
+  package (different in a workspace), and `Cargo.lock ` with the SHA-256 of
+  the checkout's `Cargo.lock` after the build. The third line is missing in
+  files written before 2026-12-26 and in a checkout without the lock. A downloaded one has none. The marker
   is written or removed only after the module file was renamed into place.
 - A locally built module gets the modification time of the moment its build
   started, so source changes during the build count as newer.
@@ -132,7 +134,11 @@ for this Emacs, or nil:
    it asks "The <module> module is older than its sources. Rebuild it now
    with cargo?". Yes starts the build (step 3); no uses the old file. The
    sources are the `*.rs` files below `src/`, `build.rs` and `Cargo.toml` of
-   the package directory, and `Cargo.lock` of the checkout.
+   the package directory, and `Cargo.lock` of the checkout. A build may
+   write `Cargo.lock` after its start, so that file counts as newer if its
+   SHA-256 differs from the one in `built-from`; its time decides only where
+   none is recorded. Another change of `Cargo.lock` while a build runs goes
+   unnoticed.
 2. **Download**, if `:url` is set, the version has no `-snapshot` suffix and
    the platform is known.
    - Consent comes from `emrs-install-download`: `ask` (default) asks
@@ -145,7 +151,9 @@ for this Emacs, or nil:
      transfer that receives no data for `emrs-install-timeout` seconds
      (default 60) is stopped and its connection closed. A response other
      than 200 for `http` and `https`, or a missing file for `file`, is a
-     failure.
+     failure. In batch mode, and in a daemon without a client's frame,
+     `url.el` runs noninteractively: it does not ask for a user name or a
+     password, and a certificate it would ask about is refused.
    - `SHA256SUMS` lines have the form `<64 hex digits>`, two spaces or a
      space and `*`, file name. The file's `secure-hash` `sha256` must equal
      its line.
@@ -183,8 +191,10 @@ the same file.
 - If loading signals an error, the installer signals a `user-error` with
   the file, the error, the platform it detected, `system-configuration`,
   `emacs-version`, what the release files need (Linux: glibc 2.28 or later;
-  macOS: Apple silicon) and `M-x emrs-install-module` as the way to install
-  again.
+  macOS: Apple silicon) and what to do: `C-u M-x emrs-install-module`, which
+  builds the module, if there is a checkout, because the same release file
+  would fail again; else `M-x emrs-install-module` to install it again and
+  the README of the package for a build.
 
 A package calls `emrs-install-load` where it calls `emrs-load-module` today.
 
@@ -195,19 +205,21 @@ A package calls `emrs-install-load` where it calls `emrs-load-module` today.
 checkout ([ADR 0009](../decisions/0009-installer-builds-with-plain-cargo.md)).
 
 - Command: `emrs-install-cargo-program` (default `"cargo"`) with
-  `build --release --target-dir <checkout>/target`, plus `-p <package>` if
-  registered, run in the checkout. A missing program is a `user-error` that
+  `build --release --message-format=json-render-diagnostics --target-dir
+  <checkout>/target`, plus `-p <package>` if registered, run in the checkout. A missing program is a `user-error` that
   names the option.
-- The library is the cdylib target of the package in
-  `cargo metadata --no-deps --format-version 1` (the registered package, or
-  else the package whose manifest is the checkout's `Cargo.toml`):
-  `<checkout>/target/release/<prefix><name><module-file-suffix>`, with `-` in
-  `<name>` replaced by `_` and `<prefix>` `lib` except on Windows.
+- The package is the registered one, or else the one whose manifest is the
+  checkout's `Cargo.toml`, in `cargo metadata --no-deps --format-version 1`.
+  The library is the file ending in `module-file-suffix` in the
+  `compiler-artifact` message for its cdylib target, so a build target from
+  `CARGO_BUILD_TARGET` or the cargo configuration is respected.
 - The asynchronous build runs in the compilation buffer
-  `*emrs-install <module>*`. When it finishes successfully, the library is
+  `*emrs-install <module>*`; cargo's messages go to a file in
+  `<directory>/<module>/`, deleted when the build ends. When it finishes successfully, the library is
   installed under the registered version with `built-from`, and a message
-  says so, adding "restart Emacs to use it" if the module is loaded. A
-  second build of the same module while one runs is a `user-error`.
+  says so, adding "restart Emacs to use it" if the module is loaded. Building
+  again from the buffer (`g`) installs again, under the version registered
+  then. A second build of the same module while one runs is a `user-error`.
 - `emrs-install-build-sync` runs the same command with `call-process`, never
   signals and returns non-nil on success; a failure becomes a warning that
   in batch mode includes the last 30 lines of output. It is meant for
@@ -244,13 +256,15 @@ options. The release section changes `1.3.0-dev` to
 | Unknown platform | No download; build or final `user-error` with `system-configuration` |
 | User declines the download | Go on to the build step |
 | Network error, timeout, HTTP status other than 200 | Message with the URL of the file that failed and the reason; go on to the build step |
+| The server asks for a login, or its certificate is not trusted, where nobody can answer (batch mode, daemon without a client's frame) | No question; like a network error |
+| A redirect of an `https://` URL leads to a URL that is not https | Like a network error, naming the target; also when a later redirect returns to https |
 | Checksum line missing for the file | Like a failed download |
 | Checksum mismatch | `user-error` with file and both checksums; nothing installed; no build offered |
 | Install directory not writable, rename fails | `user-error` with path and system error; temporary file removed. On Windows the message adds that a loaded module cannot be replaced before a restart |
 | Cargo not found | `user-error` naming `emrs-install-cargo-program` |
 | Build fails | Asynchronous: message pointing to the compilation buffer. Synchronous: warning, with the output tail in batch mode |
 | `cargo metadata` fails or finds no cdylib | `user-error` before the build starts, with Cargo's error output or naming the package and `crate-type = ["cdylib"]` |
-| The library is missing after the build | Asynchronous: message; synchronous: warning; naming the library file |
+| Cargo reports no library with `module-file-suffix` for the package, or libraries for several targets | Asynchronous: message; synchronous: warning; naming the package and the build target settings, or the libraries. Nothing is installed |
 | Loaded module reports another version | Warning, once per module |
 | Loading fails | `user-error` with the details listed under Loading |
 
@@ -274,6 +288,8 @@ like the existing suite. They use a temporary `emrs-install-directory`, a
 - Local build: `emrs-install-build-sync` on the emrs-test module crate of
   this repository (`:source` a file in `tests/emrs-test-module/`,
   `:package "emrs-test-module"`) installs the library with `built-from`.
+  With `CARGO_BUILD_TARGET` set and an old library in `target/release/`, the
+  new library is installed.
 - Stale check: a temporary fake checkout with a module file older and newer
   than its sources.
 - Loading, in a separate `emacs --batch --module-assertions` process (the

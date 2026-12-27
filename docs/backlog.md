@@ -140,3 +140,76 @@ code.
 
 Not provided; a package can restart a service from `on-exit` today. Revisit
 if several packages end up writing the same restart logic.
+
+## Review of 2026-12-26: open points
+
+Origin: full review of emrs, quarry and emrs-dirdiff, 2026-12-26. Its other
+findings are fixed on the branch `fix/review-2026-12-26`; these wait for a
+decision or were found while fixing.
+
+- **A timer that polls with `accept-process-output` while a callback is in
+  a synchronous wait** gets nothing until that callback returns. It must
+  use the synchronous functions (documented, ADR 0003).
+- **A synchronous wait inside a callback guesses whose stream it is.**
+  `emrs.el` cannot see whether a handler or a spawned task sends a stream,
+  so a wait is either paced too much or too little (ADR 0003): 100,000
+  items sent by a handler delay the answer by about 5 s, by 20 s beside
+  another fast stream of capacity 64, and beside one of capacity 1024 a
+  call ran into its timeout of 60 s. `emrs-call-stream-sync` and many short
+  waits in one callback still queue items of fast streams without a limit.
+  Recommended: the runtime reports with each drain whether an instance's
+  handler is still sending, and Lisp can fetch for one instance only, so
+  that other producers stay blocked. This changes the module interface
+  and needs a spec. No known user calls synchronously from a callback.
+- **To decide: a plist read as a map keeps the last duplicate**
+  (`emrs/src/convert/de.rs`, about line 334). `(:k 1 :k 2)` as
+  `serde_json::Value` gives 2, but `plist-get` gives 1. Recommended: the first
+  wins, as for alists.
+- **Two modules in one repository** collide on artifact names and
+  `SHA256SUMS` when the release workflow is called twice in one run.
+  Support or document it.
+- **Not run:** the changed workflows on GitHub, the redirect of cargo's
+  messages through `cmdproxy` on Windows, the SIGPIPE handling on macOS.
+- **`actions/checkout`, `setup-python` and the artifact actions** are not
+  pinned to commits.
+
+## Extensions found by comparing the two users
+
+Origin: review of 2026-12-26, from code that quarry and emrs-dirdiff both
+write themselves or work around. Ranked by value. None needs a new protocol
+version as sketched.
+
+- **Latest request wins (Elisp).** For example `(emrs-call-latest SLOT ...)`
+  and `emrs-abandon SLOT`, which cancels without running callbacks. Both
+  users keep serials or `eq` checks because `emrs-cancel` runs `on-end` at
+  once (quarry-consult, quarry-consult-grep, quarry-grep, emrs-dirdiff).
+  Open: who owns the slot; does a killed buffer count.
+- **A test kit.** `emrs-test-wait` (identical in both), public fake calls
+  and instances (quarry's tests use private constructors), and `cargo emacs`
+  printing the matching elisp directory instead of `cargo metadata` plus
+  `sed` in both `run-ert.sh`. Extends "`cargo emacs`: further subcommands".
+  Open: a separate `emrs-test.el`.
+- **A lossless path type,** such as `emrs::LispPath`: multibyte if UTF-8,
+  else unibyte. quarry drops such names, emrs-dirdiff changes them. Open:
+  the decoding rule in Elisp and how raw bytes arrive. Since the review
+  such names are `decode` and `encode` errors instead of being changed.
+- **Supersede or cancel a task inside a service.** A public child token or
+  task handle, and a `send` that also wakes on it. emrs-dirdiff polls
+  `try_send` every 1 ms to watch two flags; quarry pairs its own flag with
+  the token.
+- **An instance holder:** start when not running, remember why it ended.
+  About 40 lines in quarry, 15 in emrs-dirdiff. A minimal form is a public
+  `emrs-instance-error`. Not the same as "Automatic restart of failed
+  services".
+- **A redraw helper:** minimum interval, skip hidden buffers, redraw on
+  show. Only emrs-dirdiff has it today (about 45 lines). Open: does it
+  belong in emrs.
+- **Publish emrs:** `emrs.el` in a package archive, the crate on crates.io.
+  Both users pin a git commit and require `(emrs "0.2.0")`, which no archive
+  provides. The backlog had only the tool. Open: one package or two for
+  `emrs.el` and `emrs-install.el`.
+- **A version check** that `Cargo.toml`, the `;; Version:` header, the Lisp
+  constant and the module agree, in `cargo emacs package`; both users have
+  the same test for it.
+- **`Address<S>` shareable across threads** (`Sync`, or a documented clone
+  per thread); quarry wraps it in a `Mutex`.

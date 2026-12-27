@@ -3,7 +3,8 @@
 //! `Fake` owns a tiny Lisp heap and an `emacs_env` whose function pointers
 //! operate on it, so the serializer and deserializer run under `cargo test`
 //! without Emacs. `read` and `print` use Lisp syntax plus two extensions:
-//! `#b(1 2 255)` is a unibyte string and `#h(k v ...)` is a hash table.
+//! `#b(1 2 255)` is a unibyte string, `#r(97 233)` a multibyte string with raw
+//! bytes (every number above 127 is one), and `#h(k v ...)` a hash table.
 
 use super::env::{Env, Value};
 use super::sys::{self, emacs_env, emacs_value};
@@ -14,10 +15,18 @@ use std::os::raw::{c_char, c_int, c_void};
 #[derive(Clone, Debug, PartialEq)]
 enum Obj {
     Sym(String),
-    Int { neg: bool, mag: u128 },
+    /// Symbol whose name is a unibyte string with bytes above 127, which the
+    /// reader never produces. Printed with octal escapes.
+    RawSym(Vec<u8>),
+    Int {
+        neg: bool,
+        mag: u128,
+    },
     Float(f64),
     Str(String),
     Bytes(Vec<u8>),
+    /// Multibyte string with raw bytes, which has no UTF-8 encoding.
+    Raw(Vec<u8>),
     Cons(usize, usize),
     Vector(Vec<usize>),
     Hash(Vec<(usize, usize)>),
@@ -27,7 +36,14 @@ enum Obj {
 struct Heap {
     objs: Vec<Obj>,
     symbols: HashMap<String, usize>,
+    raw_symbols: HashMap<Vec<u8>, usize>,
+    /// Function definitions made with `fset`.
+    functions: HashMap<usize, usize>,
     pending: Option<(usize, usize)>,
+    /// Signal this symbol in the funcall that many calls ahead (1: the next).
+    signal_in: Option<(usize, &'static str)>,
+    /// Descriptor `open_channel` returns.
+    channel: c_int,
 }
 
 impl Heap {
@@ -42,6 +58,19 @@ impl Heap {
         }
         let i = self.alloc(Obj::Sym(name.to_string()));
         self.symbols.insert(name.to_string(), i);
+        i
+    }
+
+    /// The symbol with a unibyte name.
+    fn sym_from_bytes(&mut self, name: &[u8]) -> usize {
+        if let (true, Ok(name)) = (name.is_ascii(), std::str::from_utf8(name)) {
+            return self.sym(name);
+        }
+        if let Some(&i) = self.raw_symbols.get(name) {
+            return i;
+        }
+        let i = self.alloc(Obj::RawSym(name.to_vec()));
+        self.raw_symbols.insert(name.to_vec(), i);
         i
     }
 
@@ -62,13 +91,19 @@ impl Heap {
     }
 
     fn signal(&mut self, symbol: &str, data: usize) {
+        // As in Emacs, the first exit stays pending until it is cleared.
         let symbol = self.sym(symbol);
-        self.pending = Some((symbol, data));
+        self.pending.get_or_insert((symbol, data));
     }
 
     fn print(&self, i: usize, out: &mut String) {
         match &self.objs[i] {
             Obj::Sym(name) => out.push_str(name),
+            Obj::RawSym(name) => {
+                for &b in name {
+                    if b.is_ascii() { out.push(b as char) } else { out.push_str(&format!("\\{b:o}")) }
+                }
+            }
             Obj::Int { neg, mag } => {
                 if *neg {
                     out.push('-');
@@ -89,6 +124,10 @@ impl Heap {
             Obj::Bytes(bytes) => {
                 let parts: Vec<String> = bytes.iter().map(|b| b.to_string()).collect();
                 out.push_str(&format!("#b({})", parts.join(" ")));
+            }
+            Obj::Raw(bytes) => {
+                let parts: Vec<String> = bytes.iter().map(|b| b.to_string()).collect();
+                out.push_str(&format!("#r({})", parts.join(" ")));
             }
             Obj::Cons(..) => {
                 out.push('(');
@@ -201,15 +240,15 @@ impl Reader<'_> {
                 assert_eq!(self.chars.next(), Some('('), "fake reader: expected ( after #{kind}");
                 let (items, _) = self.items_until(')');
                 match kind {
-                    'b' => {
+                    'b' | 'r' => {
                         let bytes = items
                             .iter()
                             .map(|&i| match self.heap.objs[i] {
                                 Obj::Int { mag, .. } => mag as u8,
-                                _ => panic!("fake reader: #b takes integers"),
+                                _ => panic!("fake reader: #{kind} takes integers"),
                             })
                             .collect();
-                        self.heap.alloc(Obj::Bytes(bytes))
+                        self.heap.alloc(if kind == 'b' { Obj::Bytes(bytes) } else { Obj::Raw(bytes) })
                     }
                     'h' => {
                         let pairs = items.chunks(2).map(|kv| (kv[0], kv[1])).collect();
@@ -253,7 +292,7 @@ pub(crate) struct Fake {
 
 impl Fake {
     pub(crate) fn new() -> Fake {
-        let mut heap = Box::new(Heap::default());
+        let mut heap = Box::new(Heap { channel: -1, ..Heap::default() });
         heap.sym("nil");
         heap.sym("t");
         let env = Box::new(emacs_env {
@@ -263,7 +302,7 @@ impl Fake {
             free_global_ref: None,
             non_local_exit_check,
             non_local_exit_clear,
-            non_local_exit_get: None,
+            non_local_exit_get,
             non_local_exit_signal,
             non_local_exit_throw: None,
             make_function,
@@ -318,6 +357,23 @@ impl Fake {
         out
     }
 
+    /// Make the `calls`-th funcall from now signal `symbol`, as a quit does
+    /// that arrives in the middle of a module function.
+    pub(crate) fn signal_in(&mut self, calls: usize, symbol: &'static str) {
+        self.heap.signal_in = Some((calls, symbol));
+    }
+
+    /// Make `open_channel` return `fd`.
+    #[cfg(unix)]
+    pub(crate) fn set_channel(&mut self, fd: c_int) {
+        self.heap.channel = fd;
+    }
+
+    /// True if `fset` gave `symbol` a function.
+    pub(crate) fn is_defined(&self, symbol: Value) -> bool {
+        self.heap.functions.contains_key(&to_index(symbol.0))
+    }
+
     /// The pending signal as `(SYMBOL . DATA)`, if any.
     pub(crate) fn pending(&self) -> Option<String> {
         self.heap.pending.map(|(symbol, data)| {
@@ -351,8 +407,25 @@ unsafe extern "C" fn non_local_exit_clear(env: *mut emacs_env) {
     unsafe { heap(env).pending = None }
 }
 
+unsafe extern "C" fn non_local_exit_get(
+    env: *mut emacs_env,
+    symbol: *mut emacs_value,
+    data: *mut emacs_value,
+) -> c_int {
+    match unsafe { heap(env) }.pending {
+        Some((s, d)) => {
+            unsafe {
+                *symbol = to_value(s);
+                *data = to_value(d);
+            }
+            sys::FUNCALL_EXIT_SIGNAL
+        }
+        None => sys::FUNCALL_EXIT_RETURN,
+    }
+}
+
 unsafe extern "C" fn non_local_exit_signal(env: *mut emacs_env, symbol: emacs_value, data: emacs_value) {
-    unsafe { heap(env).pending = Some((to_index(symbol), to_index(data))) }
+    unsafe { heap(env).pending.get_or_insert((to_index(symbol), to_index(data))) };
 }
 
 unsafe extern "C" fn make_function(
@@ -379,6 +452,14 @@ unsafe extern "C" fn funcall(
         _ => String::new(),
     };
     let nil = h.sym("nil");
+    match h.signal_in.take() {
+        Some((1, symbol)) => {
+            h.signal(symbol, nil);
+            return to_value(nil);
+        }
+        Some((calls, symbol)) => h.signal_in = Some((calls - 1, symbol)),
+        None => {}
+    }
     let result = match name.as_str() {
         "list" => h.list(&args, None),
         "vector" => h.alloc(Obj::Vector(args)),
@@ -408,6 +489,20 @@ unsafe extern "C" fn funcall(
         }
         "symbol-name" => match h.objs[args[0]].clone() {
             Obj::Sym(s) => h.alloc(Obj::Str(s)),
+            Obj::RawSym(s) => h.alloc(Obj::Bytes(s)),
+            _ => {
+                h.signal("wrong-type-argument", args[0]);
+                nil
+            }
+        },
+        "fset" => {
+            h.functions.insert(args[0], args[1]);
+            args[1]
+        }
+        "provide" => args[0],
+        "intern" => match h.objs[args[0]].clone() {
+            Obj::Str(s) => h.sym(&s),
+            Obj::Bytes(s) => h.sym_from_bytes(&s),
             _ => {
                 h.signal("wrong-type-argument", args[0]);
                 nil
@@ -432,17 +527,18 @@ unsafe extern "C" fn funcall(
 }
 
 unsafe extern "C" fn intern(env: *mut emacs_env, name: *const c_char) -> emacs_value {
-    let name = unsafe { CStr::from_ptr(name) }.to_str().unwrap();
-    unsafe { to_value(heap(env).sym(name)) }
+    // Emacs takes ASCII only: it makes other names unibyte, byte by byte.
+    let name = unsafe { CStr::from_ptr(name) }.to_bytes();
+    unsafe { to_value(heap(env).sym_from_bytes(name)) }
 }
 
 unsafe extern "C" fn type_of(env: *mut emacs_env, arg: emacs_value) -> emacs_value {
     let h = unsafe { heap(env) };
     let name = match &h.objs[to_index(arg)] {
-        Obj::Sym(_) => "symbol",
+        Obj::Sym(_) | Obj::RawSym(_) => "symbol",
         Obj::Int { .. } => "integer",
         Obj::Float(_) => "float",
-        Obj::Str(_) | Obj::Bytes(_) => "string",
+        Obj::Str(_) | Obj::Bytes(_) | Obj::Raw(_) => "string",
         Obj::Cons(..) => "cons",
         Obj::Vector(_) => "vector",
         Obj::Hash(_) => "hash-table",
@@ -510,6 +606,8 @@ unsafe extern "C" fn copy_string_contents(
     let bytes = match &h.objs[to_index(value)] {
         Obj::Str(s) => s.as_bytes().to_vec(),
         Obj::Bytes(b) => b.clone(),
+        // Emacs signals (wrong-type-argument unicode-string-p STRING), the
+        // same condition as for a value that is no string: `Obj::Raw` too.
         _ => {
             h.signal("wrong-type-argument", to_index(value));
             return false;
@@ -621,8 +719,8 @@ unsafe extern "C" fn make_big_integer(
     unsafe { to_value(heap(env).alloc(Obj::Int { neg: sign < 0 && mag != 0, mag })) }
 }
 
-unsafe extern "C" fn open_channel(_env: *mut emacs_env, _pipe: emacs_value) -> c_int {
-    -1
+unsafe extern "C" fn open_channel(env: *mut emacs_env, _pipe: emacs_value) -> c_int {
+    unsafe { heap(env).channel }
 }
 
 #[cfg(test)]
@@ -644,6 +742,7 @@ mod tests {
             "(:x 1 :y (2 3))",
             "[1 \"two\" three]",
             "#b(0 127 255)",
+            "#r(97 233)",
             "#h(\"a\" 1 \"b\" 2)",
         ] {
             let value = fake.read(text);
@@ -660,10 +759,21 @@ mod tests {
         let list = env.list(&[one, s]).unwrap();
         assert_eq!(env.type_name(list).unwrap(), "cons");
         assert_eq!(env.extract_i64(env.car(list).unwrap()).unwrap(), 1);
-        assert_eq!(env.string(env.car(env.cdr(list).unwrap()).unwrap()).unwrap(), "hé");
+        assert_eq!(env.string_lossy(env.car(env.cdr(list).unwrap()).unwrap()).unwrap(), "hé");
         let big = env.make_big(true, u64::MAX as u128 + 5).unwrap();
         assert_eq!(env.extract_big(big).unwrap(), Some((true, u64::MAX as u128 + 5)));
         assert_eq!(fake.print(list), "(1 \"hé\")");
+    }
+
+    #[test]
+    fn non_ascii_names_make_the_symbols_the_reader_makes() {
+        let mut fake = Fake::new();
+        let read = fake.read("(:größe)");
+        let env = fake.env();
+        let symbol = env.intern(":größe").unwrap();
+        assert_eq!(env.symbol_name(symbol).unwrap(), ":größe");
+        let read = env.car(read).unwrap();
+        assert_eq!(symbol.0, read.0, "{} and {}", fake.print(symbol), fake.print(read));
     }
 
     #[test]

@@ -158,7 +158,9 @@ Jobs:
    table). Installs the toolchain and its target, `cargo-emacs` as `cargo-emacs`
    says, and for Linux pinned versions of zig and `cargo-zigbuild`. Runs
    `cargo emacs package --target <triple> [-p <package>] --dir $RUNNER_TEMP/dist`, with
-   `--zigbuild` and the triple `<triple>.2.28` on Linux. The run must produce
+   `--zigbuild` and the triple `<triple>.2.28` on Linux, and with `--locked`
+   if the workspace has a `Cargo.lock`, so that all platforms build the same
+   dependencies. The run must produce
    exactly one file. On Linux, the highest `GLIBC_` symbol version that
    `readelf --dyn-syms -W` reports for the file must be at most 2.28
    ([ADR 0005](../decisions/0005-linux-builds-with-zigbuild-against-glibc-2-28.md)).
@@ -194,7 +196,9 @@ Jobs:
    `v<version>`, no notes, as a draft, and as a prerelease if the version
    contains `-`), uploads the assets and `SHA256SUMS` with
    `gh release upload --clobber`, and publishes a release it created only
-   after the upload. A release the author created beforehand,
+   after the upload. The draft carries a mark in its notes, an HTML comment
+   that is removed when it is published, so that rerunning a failed job
+   publishes it as well. A release the author created beforehand,
    with notes or as a draft, is kept and gets the files.
 
 Actions of GitHub (`actions/*`) are pinned to a major version, all others to
@@ -226,6 +230,7 @@ duration.
 | `--platform` without a value, or with characters outside the allowed set | Usage message, exit status 2 |
 | `rustc -vV` fails or has no `host:` line | Message with the error; exit status 1 |
 | The platform was derived (no `--platform`), but a library lies in `<target-dir>/<triple>/<profile>/` with a triple of another platform, because Cargo took the target from `CARGO_BUILD_TARGET` or its configuration | Message naming both platforms and `--target`; exit status 1; nothing is installed |
+| The platform was derived, but a library lies neither in `<target-dir>/<profile>/`, where Cargo builds for the host, nor below a triple of the table | Message naming the triple and `--platform`; exit status 1; nothing is installed |
 | `--zigbuild` and `cargo zigbuild` is not installed | Cargo's error is shown; exit with its status |
 
 In the workflow, every failure fails the run, and with `publish` true nothing
@@ -237,10 +242,12 @@ is uploaded unless all builds and tests passed:
 | A platform in `platforms` is not in the table | `prepare` fails and names it |
 | `platforms` is empty, not an array of strings, or has duplicates | `prepare` fails and shows the value |
 | A build produces no file or more than one | `build` fails; the message points to `package` |
+| The repository's `Cargo.lock` does not match its manifests | `build` fails with Cargo's error |
 | A Linux library needs glibc newer than 2.28 | `build` fails and names the symbol version found |
 | `cargo metadata` fails in a test job | `test` fails with Cargo's error |
 | Smoke test or `test-command` fails | `test` fails; `publish` does not run |
-| Uploading fails part way | `publish` fails; rerunning the job replaces the files (`--clobber`) |
+| Uploading fails part way | `publish` fails; rerunning the job replaces the files (`--clobber`) and publishes the draft if the workflow made it |
+| `gh` cannot tell whether the release exists | `publish` fails before it changes anything; it does not create a second release |
 
 ## Testing
 

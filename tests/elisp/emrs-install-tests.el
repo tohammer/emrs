@@ -11,6 +11,11 @@
 (require 'ert)
 (require 'cl-lib)
 (require 'emrs-install)
+(require 'auth-source)
+(require 'network-stream)
+
+(defvar nsm-noninteractive)
+(defvar url-http-real-basic-auth-storage)
 
 (defconst emrs-install-test--module-file
   (locate-file "emrs-test-module" load-path (list module-file-suffix))
@@ -61,6 +66,16 @@ BINDINGS is (DIR ROOT) naming the variables for both."
      (unwind-protect (progn ,@body)
        (delete-directory ,(car bindings) t)
        (delete-directory ,(cadr bindings) t))))
+
+;; A daemon starting up has only the initial terminal: `y-or-n-p' reads
+;; from its stdin there and hangs it.
+(defmacro emrs-install-test--with-terminal (name &rest body)
+  "Run BODY as in a daemon whose selected terminal is NAME."
+  (declare (indent 1))
+  `(let ((noninteractive nil))
+     (cl-letf (((symbol-function 'daemonp) (lambda () t))
+               ((symbol-function 'terminal-name) (lambda (&rest _) ,name)))
+       ,@body)))
 
 ;;;; Platform
 
@@ -328,6 +343,40 @@ BINDINGS is (URL) naming the variable for the base URL of the server."
       (should (equal (emrs-install--fetch (concat url "from")) "ok"))
       (should-not (emrs-install-test--http-leftovers processes buffers)))))
 
+(ert-deftest emrs-install-test-http-redirect-leaves-https ()
+  ;; The server speaks plain HTTP; connections for https URLs lose their
+  ;; TLS here, so that url.el follows the redirects itself.
+  (let ((open (symbol-function 'open-network-stream))
+        (locations nil))
+    (emrs-install-test--with-server (url)
+        (lambda (proc)
+          (emrs-install-test--send
+           proc
+           (if-let* ((location (pop locations)))
+               (format "HTTP/1.1 302 Found\r\nLocation: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                       location)
+             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")))
+      (cl-letf (((symbol-function 'open-network-stream)
+                 (lambda (name buffer host service &rest parameters)
+                   (apply open name buffer host service
+                          (plist-put (copy-sequence parameters)
+                                     :type 'plain)))))
+        (let* ((emrs-install-timeout 10)
+               (http (concat url "to"))
+               (https (concat "https" (string-remove-prefix "http" http)))
+               (fetch (lambda (&rest targets)
+                        (setq locations targets)
+                        (emrs-install--fetch https))))
+          (should (equal (funcall fetch https) "ok"))
+          ;; Also when a later redirect returns to https.
+          (dolist (targets (list (list http) (list http https)
+                                 (list https http)))
+            (let ((err (should-error (apply fetch targets)
+                                     :type 'emrs-install--fetch-failed)))
+              (should (equal (cdr err)
+                             (list https (format "redirected to %s, which is not https"
+                                                 http)))))))))))
+
 (ert-deftest emrs-install-test-http-timeout-is-idle ()
   ;; Five bytes 0.4 s apart: longer in total than the timeout, but never
   ;; idle for that long.
@@ -369,6 +418,52 @@ BINDINGS is (URL) naming the variable for the base URL of the server."
         (should (equal (nth 1 err) (concat url "f")))
         (should (string-match-p "404" (nth 2 err))))
       (should-not (emrs-install-test--http-leftovers processes buffers)))))
+
+(require 'url-util)
+
+(defun emrs-install-test--fetch-401 ()
+  "Fetch from a server that answers 401.
+Return (ERROR ASKED NSM), the error data, how often url.el was about to
+ask for a name or a password, and `nsm-noninteractive' while the request
+ran."
+  (let ((asked 0) (nsm nil)
+        (interactive-p (symbol-function 'url-interactive-p))
+        (auth-sources nil)
+        (url-http-real-basic-auth-storage nil))
+    (emrs-install-test--with-server (url)
+        (lambda (proc)
+          (setq nsm (with-temp-buffer (bound-and-true-p nsm-noninteractive)))
+          (emrs-install-test--send
+           proc (concat "HTTP/1.1 401 Unauthorized\r\n"
+                        "WWW-Authenticate: Basic realm=\"r\"\r\n"
+                        "Content-Length: 0\r\nConnection: close\r\n\r\n")))
+      ;; Not `read-string': compiled code calls that primitive directly where
+      ;; Emacs cannot build a trampoline, as on Windows without libgccjit.
+      (cl-letf (((symbol-function 'url-interactive-p)
+                 (lambda ()
+                   (when (funcall interactive-p) (cl-incf asked))
+                   nil)))
+        (let* ((emrs-install-timeout 10)
+               (err (should-error (emrs-install--fetch (concat url "f"))
+                                  :type 'emrs-install--fetch-failed)))
+          (list err asked nsm))))))
+
+(ert-deftest emrs-install-test-http-401-does-not-ask-without-user ()
+  ;; Batch mode, and a daemon without a client: nobody can answer.
+  (pcase-let ((`(,err ,asked ,nsm) (emrs-install-test--fetch-401)))
+    (should (string-match-p "401" (nth 2 err)))
+    (should (equal asked 0))
+    (should nsm))
+  (emrs-install-test--with-terminal "initial_terminal"
+    (pcase-let ((`(,err ,asked ,nsm) (emrs-install-test--fetch-401)))
+      (should (string-match-p "401" (nth 2 err)))
+      (should (equal asked 0))
+      (should nsm)))
+  ;; A client's frame can answer.
+  (emrs-install-test--with-terminal "/dev/pts/1"
+    (pcase-let ((`(,_err ,asked ,nsm) (emrs-install-test--fetch-401)))
+      (should (> asked 0))
+      (should-not nsm))))
 
 (ert-deftest emrs-install-test-other-scheme-fails ()
   ;; A scheme that url.el handles but that has no HTTP status.
@@ -496,6 +591,101 @@ BINDINGS is (URL) naming the variable for the base URL of the server."
                 (file-name-directory
                  (emrs-install--installed-file 'emrs-test "0.1.0"))))))))
 
+(defun emrs-install-test--make-crate (checkout)
+  "Make a crate without dependencies in CHECKOUT and register it as `m'."
+  (make-directory (expand-file-name "src" checkout) t)
+  (write-region (concat "[package]\nname = \"tiny-mod\"\nversion = \"1.0.0\"\n"
+                        "edition = \"2021\"\n[lib]\ncrate-type = [\"cdylib\"]\n"
+                        "[workspace]\n")
+                nil (expand-file-name "Cargo.toml" checkout))
+  (write-region "#[no_mangle]\npub extern \"C\" fn tiny_answer() -> i32 { 42 }\n"
+                nil (expand-file-name "src/lib.rs" checkout))
+  (write-region "" nil (expand-file-name "m.el" checkout))
+  (emrs-install-register 'm :version "1.0.0"
+                         :source (expand-file-name "m.el" checkout)))
+
+(defun emrs-install-test--host-triple ()
+  "Return the target triple that rustc builds for by default."
+  (with-temp-buffer
+    (call-process "rustc" nil t nil "-vV")
+    (goto-char (point-min))
+    (and (re-search-forward "^host: \\(\\S-+\\)" nil t) (match-string 1))))
+
+(defun emrs-install-test--wait-for-build (module)
+  "Wait until the asynchronous build of MODULE has ended."
+  (let ((name (emrs-install--buffer-name module))
+        (deadline (+ (float-time) 300)))
+    (while (and (< (float-time) deadline)
+                (or (get-buffer-process name)
+                    (gethash name emrs-install--builds)))
+      (accept-process-output nil 0.05))))
+
+(ert-deftest emrs-install-test-build-takes-library-from-cargo ()
+  ;; With a build target, cargo writes to target/<triple>/release/; an old
+  ;; library in target/release/ must not be taken for the result.
+  (skip-unless (and (executable-find emrs-install-cargo-program)
+                    (executable-find "rustc")))
+  (emrs-install-test--with-env (dir _root)
+    (let* ((checkout (file-name-as-directory
+                      (file-truename (expand-file-name "co" dir))))
+           (triple (emrs-install-test--host-triple))
+           (process-environment (cons (concat "CARGO_BUILD_TARGET=" triple)
+                                      process-environment))
+           (name (concat (if (eq system-type 'windows-nt) "" "lib")
+                         "tiny_mod" module-file-suffix))
+           (old (expand-file-name (concat "target/release/" name) checkout))
+           (new (expand-file-name (format "target/%s/release/%s" triple name)
+                                  checkout))
+           (installed (emrs-install--installed-file 'm "1.0.0")))
+      (emrs-install-test--make-crate checkout)
+      (make-directory (file-name-directory old) t)
+      (write-region "old" nil old)
+      (should (emrs-install-build-sync 'm))
+      (should (equal (emrs-install-test--sha installed)
+                     (emrs-install-test--sha new)))
+      (delete-file installed)
+      (emrs-install-build 'm)
+      (emrs-install-test--wait-for-build 'm)
+      (should (equal (emrs-install-test--sha installed)
+                     (emrs-install-test--sha new)))
+      ;; The file with cargo's messages is gone.
+      (should (equal (directory-files (expand-file-name "m" dir) nil
+                                      directory-files-no-dot-files-regexp)
+                     '("1.0.0"))))))
+
+(ert-deftest emrs-install-test-rebuild-in-build-buffer-installs ()
+  ;; `g' in the build buffer runs `recompile'.
+  (skip-unless (executable-find emrs-install-cargo-program))
+  (emrs-install-test--with-env (dir _root)
+    (let* ((checkout (file-name-as-directory
+                      (file-truename (expand-file-name "co" dir))))
+           (installed (emrs-install--installed-file 'm "1.0.0"))
+           (compilation-ask-about-save nil)
+           first start)
+      (emrs-install-test--make-crate checkout)
+      (emrs-install-build 'm)
+      (emrs-install-test--wait-for-build 'm)
+      (setq first (emrs-install-test--sha installed))
+      (write-region "#[no_mangle]\npub extern \"C\" fn tiny_other() -> i32 { 7 }\n"
+                    nil (expand-file-name "src/lib.rs" checkout))
+      (setq start (current-time))
+      (with-current-buffer (emrs-install--buffer-name 'm)
+        (should (eq (key-binding "g") 'recompile))
+        (recompile))
+      (emrs-install-test--wait-for-build 'm)
+      (should-not (equal (emrs-install-test--sha installed) first))
+      ;; It has the start time of the second build.
+      (should (time-less-p (time-subtract start 1)
+                           (file-attribute-modification-time
+                            (file-attributes installed))))
+      (should-not (emrs-install--stale-p checkout installed))
+      ;; A package that registered a newer version meanwhile gets that one.
+      (emrs-install-register 'm :version "1.1.0"
+                             :source (expand-file-name "m.el" checkout))
+      (with-current-buffer (emrs-install--buffer-name 'm) (recompile))
+      (emrs-install-test--wait-for-build 'm)
+      (should (file-exists-p (emrs-install--installed-file 'm "1.1.0"))))))
+
 (ert-deftest emrs-install-test-download-removes-built-from ()
   (emrs-install-test--with-env (_dir root)
     (skip-unless (emrs-install-platform))
@@ -520,7 +710,7 @@ BINDINGS is (URL) naming the variable for the base URL of the server."
           "{\"kind\":[\"cdylib\"],\"crate_types\":[\"cdylib\"],\"name\":\"my-mod\"}]}]}")
   "Recorded `cargo metadata' output; %s is the manifest of the second package.")
 
-(ert-deftest emrs-install-test-library-file ()
+(ert-deftest emrs-install-test-cdylib-package ()
   (emrs-install-test--with-env (dir _root)
     (let* ((checkout (file-name-as-directory (file-truename dir)))
            (manifest (expand-file-name "Cargo.toml" checkout))
@@ -528,24 +718,53 @@ BINDINGS is (URL) naming the variable for the base URL of the server."
                       (format emrs-install-test--metadata manifest)
                       :object-type 'alist :array-type 'list)))
       (write-region "" nil manifest)
-      (let ((system-type 'gnu/linux))
-        (should (equal (emrs-install--library-file metadata checkout nil)
-                       (concat checkout "target/release/libmy_mod"
-                               module-file-suffix)))
-        (should (equal (emrs-install--library-file metadata checkout "my-mod")
-                       (concat checkout "target/release/libmy_mod"
-                               module-file-suffix))))
-      (let ((system-type 'windows-nt))
-        (cl-letf (((symbol-function 'file-truename) #'identity))
-          (should (equal (emrs-install--library-file metadata checkout nil)
-                         (concat checkout "target/release/my_mod"
-                                 module-file-suffix)))))
-      (let ((err (should-error (emrs-install--library-file metadata checkout "other")
+      (dolist (package '(nil "my-mod"))
+        (should (equal (alist-get 'name (emrs-install--cdylib-package
+                                         metadata checkout package))
+                       "my-mod")))
+      (let ((err (should-error (emrs-install--cdylib-package metadata checkout "other")
                                :type 'user-error)))
         (should (string-match-p "other" (cadr err)))
         (should (string-match-p "crate-type = \\[\"cdylib\"\\]" (cadr err))))
-      (should-error (emrs-install--library-file metadata checkout "missing")
+      (should-error (emrs-install--cdylib-package metadata checkout "missing")
                     :type 'user-error))))
+
+(defun emrs-install-test--artifact (id crate-type &rest files)
+  "Return the message of cargo that package ID produced FILES.
+CRATE-TYPE is the crate type of the target."
+  (concat (json-serialize
+           `(:reason "compiler-artifact" :package_id ,id
+             :target (:name "x" :crate_types [,crate-type])
+             :filenames ,(vconcat files)))
+          "\n"))
+
+(ert-deftest emrs-install-test-built-library ()
+  (let ((package '((id . "path+file:///x#my-mod@1.0.0") (name . "my-mod")))
+        (id "path+file:///x#my-mod@1.0.0")
+        (lib (concat "/t/release/libmy_mod" module-file-suffix)))
+    (should (equal (emrs-install--built-library
+                    (concat "a line of a build script\n{not JSON}\n"
+                            (emrs-install-test--artifact
+                             "other" "cdylib" (concat "/t/o" module-file-suffix))
+                            (emrs-install-test--artifact
+                             id "bin" (concat "/t/bin" module-file-suffix))
+                            (emrs-install-test--artifact
+                             id "cdylib" "/t/release/my_mod.pdb" lib)
+                            "{\"reason\":\"build-finished\",\"success\":true}\n")
+                    package)
+                   lib))
+    ;; A library for another system, or for several targets.
+    (let ((err (should-error (emrs-install--built-library
+                              (emrs-install-test--artifact id "cdylib" "/t/a.wasm")
+                              package)
+                             :type 'user-error)))
+      (should (string-match-p "my-mod.*CARGO_BUILD_TARGET" (cadr err))))
+    (should-error (emrs-install--built-library
+                   (concat (emrs-install-test--artifact id "cdylib" lib)
+                           (emrs-install-test--artifact
+                            id "cdylib" (concat "/t/two" module-file-suffix)))
+                   package)
+                  :type 'user-error)))
 
 (ert-deftest emrs-install-test-stale ()
   (emrs-install-test--with-env (dir _root)
@@ -663,15 +882,32 @@ BINDINGS is (FILE) naming the variable for the installed file."
         (should (equal (emrs-install--present 'm "1.0.0" file) file))
         (should (equal (list asked built) '(2 (m))))))))
 
-;; A daemon starting up has only the initial terminal: `y-or-n-p' reads
-;; from its stdin there and hangs it.
-(defmacro emrs-install-test--with-terminal (name &rest body)
-  "Run BODY as in a daemon whose selected terminal is NAME."
-  (declare (indent 1))
-  `(let ((noninteractive nil))
-     (cl-letf (((symbol-function 'daemonp) (lambda () t))
-               ((symbol-function 'terminal-name) (lambda (&rest _) ,name)))
-       ,@body)))
+(ert-deftest emrs-install-test-lock-written-by-the-build-is-not-newer ()
+  ;; The first build in a checkout writes Cargo.lock after its start, the
+  ;; time that the installed module carries.
+  (skip-unless (executable-find emrs-install-cargo-program))
+  (emrs-install-test--with-env (dir _root)
+    (let* ((checkout (file-name-as-directory
+                      (file-truename (expand-file-name "co" dir))))
+           (lock (expand-file-name "Cargo.lock" checkout))
+           (file (emrs-install--installed-file 'm "1.0.0"))
+           (asked 0)
+           (check (lambda ()
+                    (setq asked 0)
+                    (let ((noninteractive nil))
+                      (cl-letf (((symbol-function 'y-or-n-p)
+                                 (lambda (&rest _) (cl-incf asked) nil)))
+                        (emrs-install--present 'm "1.0.0" file))
+                      asked))))
+      (emrs-install-test--make-crate checkout)
+      (should (emrs-install-build-sync 'm))
+      (should (file-exists-p lock))
+      ;; Also on file systems with coarse times.
+      (set-file-times lock (time-add nil 10))
+      (should (equal (funcall check) 0))
+      ;; Other dependencies: the lock has other contents.
+      (write-region "# changed\n" nil lock 'append)
+      (should (equal (funcall check) 1)))))
 
 (ert-deftest emrs-install-test-daemon-without-client-does-not-ask ()
   (emrs-install-test--with-built (file)
@@ -712,15 +948,17 @@ BINDINGS is (FILE) naming the variable for the installed file."
 (ert-deftest emrs-install-test-build-finished-hook ()
   (emrs-install-test--with-env (dir _root)
     (emrs-install-register 'm :version "2.0.0")
-    (let* ((lib (expand-file-name "lib.so" dir))
+    (let* ((lib (expand-file-name (concat "lib" module-file-suffix) dir))
            (name (emrs-install--buffer-name 'm))
            (buffer (get-buffer-create name))
            (start (time-subtract nil 3600))
            (co (file-name-as-directory dir))
            (pkg (file-name-as-directory (expand-file-name "pkg" dir)))
+           (messages (expand-file-name "messages" dir))
            (entry (list 'm "1.0.0"
-                        (list :library lib :checkout co :package-dir pkg
-                              :start start)))
+                        (list :package '((id . "m-id") (name . "m"))
+                              :checkout co :package-dir pkg
+                              :messages messages :start start)))
            (emrs-install--builds (make-hash-table :test 'equal)))
       (write-region "lib" nil lib)
       (unwind-protect
@@ -738,8 +976,11 @@ BINDINGS is (FILE) naming the variable for the installed file."
             ;; Success installs under the version captured at the start,
             ;; with the start time as modification time.
             (puthash name entry emrs-install--builds)
+            (write-region (emrs-install-test--artifact "m-id" "cdylib" lib)
+                          nil messages)
             (emrs-install--build-finished buffer "finished\n")
             (should (zerop (hash-table-count emrs-install--builds)))
+            (should-not (file-exists-p messages))
             (let ((file (emrs-install--installed-file 'm "1.0.0")))
               (should (file-exists-p file))
               (should-not (file-exists-p (emrs-install--installed-file 'm "2.0.0")))
@@ -956,6 +1197,29 @@ before loading.  Return (EXIT . OUTPUT)."
                               (cdr res)))
       (should (string-match-p "^Platform: .*; system-configuration: .*; Emacs "
                               (cdr res))))))
+
+(ert-deftest emrs-install-test-load-failure-suggests-the-build ()
+  ;; The checksum of a downloaded module was right, so the same download
+  ;; again does not help, for example where glibc is too old.
+  (emrs-install-test--with-env (_dir root)
+    (let* ((setup (lambda (source)
+                    `(let ((f (emrs-install--installed-file 'emrs-test "0.1.0")))
+                       (emrs-install-register 'emrs-test :version "0.1.0"
+                                              :source ,source)
+                       (make-directory (file-name-directory f) t)
+                       (write-region "not a module" nil f))))
+           (with-checkout
+            (cdr (emrs-install-test--run
+                  "0.1.0" root
+                  (funcall setup (expand-file-name "elisp/emrs.el"
+                                                   emrs-install-test--repo)))))
+           (without (cdr (emrs-install-test--run "0.1.0" root
+                                                 (funcall setup nil)))))
+      (should (string-match-p "^To build the module on this machine instead: C-u M-x emrs-install-module$"
+                              with-checkout))
+      (should-not (string-match-p "again" with-checkout))
+      (should (string-match-p "^To install the module again: M-x emrs-install-module\\.  If that does not help, build it from a checkout of the package (see its README)\\.$"
+                              without)))))
 
 (ert-deftest emrs-install-test-load-version-warning-names-loaded-file ()
   ;; The module is already loaded from elsewhere; the registered version

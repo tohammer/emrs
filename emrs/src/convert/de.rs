@@ -3,7 +3,10 @@
 use crate::ffi::env::{Env, Exit, Value};
 use crate::names::to_kebab;
 use serde::de::{self, DeserializeOwned, DeserializeSeed, IntoDeserializer, Visitor};
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::fmt;
+use std::hash::{BuildHasher, RandomState};
 
 /// Maximum nesting depth of a decoded value.
 const MAX_DEPTH: usize = 128;
@@ -64,7 +67,7 @@ type Result<T> = std::result::Result<T, DeError>;
 
 /// Convert a Lisp value to `T`. Must run on the Emacs thread.
 pub(crate) fn from_lisp<T: DeserializeOwned>(env: &Env, value: Value) -> Result<T> {
-    T::deserialize(De { env, value, depth: 0 })
+    T::deserialize(De { env, value, depth: 0, probe: None })
 }
 
 #[derive(PartialEq)]
@@ -137,9 +140,26 @@ struct De<'e> {
     env: &'e Env,
     value: Value,
     depth: usize,
+    /// Set for a key of an alist only.
+    probe: Option<&'e Probe>,
 }
 
 impl<'e> De<'e> {
+    /// Tell the alist this key belongs to how its type is read.
+    fn note(&self, shape: Shape) {
+        if let Some(probe) = self.probe {
+            // The first call counts: `deserialize_any` calls other methods.
+            if probe.shape.get().is_none() {
+                probe.shape.set(Some(shape));
+            }
+        }
+    }
+
+    /// The content of this value if the alist has read it already.
+    fn already_read(&self) -> Option<KeyId> {
+        self.probe.and_then(|probe| probe.read.take())
+    }
+
     fn kind(&self) -> Result<Kind> {
         kind_of(self.env, self.value)
     }
@@ -151,7 +171,16 @@ impl<'e> De<'e> {
         }
     }
 
+    /// The text of a value that is known to be a string.
+    fn text(&self) -> Result<String> {
+        let bytes = self.env.string_bytes(self.value)?;
+        utf8(bytes.ok_or_else(not_utf8)?)
+    }
+
     fn int_parts(&self) -> Result<(bool, u128)> {
+        if let Some(KeyId::Int(negative, magnitude)) = self.already_read() {
+            return Ok((negative, magnitude));
+        }
         if self.kind()? != Kind::Int {
             return Err(self.mismatch("integer"));
         }
@@ -208,8 +237,16 @@ impl<'e> De<'e> {
             Kind::Hash => self.env.call("emrs--hash-to-alist", &[self.value])?,
             _ => return Err(self.mismatch("alist or hash table")),
         };
-        Ok(Alist { env: self.env, depth: self.depth, cur, value: None })
+        Ok(Alist { env: self.env, depth: self.depth, cur, value: None, probe: Probe::default(), seen: Seen::default() })
     }
+}
+
+fn not_utf8() -> DeError {
+    DeError::msg("string is not valid UTF-8")
+}
+
+fn utf8(bytes: Vec<u8>) -> Result<String> {
+    String::from_utf8(bytes).map_err(|_| not_utf8())
 }
 
 /// A deserializer for a value nested one level below `depth`.
@@ -217,7 +254,7 @@ fn child<'e>(env: &'e Env, value: Value, depth: usize) -> Result<De<'e>> {
     if depth >= MAX_DEPTH {
         return Err(DeError::msg(format!("value is nested deeper than {MAX_DEPTH} levels")));
     }
-    Ok(De { env, value, depth: depth + 1 })
+    Ok(De { env, value, depth: depth + 1, probe: None })
 }
 
 /// Fail unless `value` is nil or a proper list. One call into Lisp rejects
@@ -246,6 +283,7 @@ fn pop(env: &Env, cur: &mut Value) -> Result<Option<Value>> {
 macro_rules! de_signed {
     ($($method:ident $visit:ident $ty:ty),*) => {$(
         fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+            self.note(Shape::Int);
             let n = self.signed()?;
             let n = <$ty>::try_from(n)
                 .map_err(|_| DeError::msg(format!("integer {n} out of range for {}", stringify!($ty))))?;
@@ -257,6 +295,7 @@ macro_rules! de_signed {
 macro_rules! de_unsigned {
     ($($method:ident $visit:ident $ty:ty),*) => {$(
         fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+            self.note(Shape::Int);
             let n = self.unsigned()?;
             let n = <$ty>::try_from(n)
                 .map_err(|_| DeError::msg(format!("integer {n} out of range for {}", stringify!($ty))))?;
@@ -269,6 +308,7 @@ impl<'de> de::Deserializer<'de> for De<'_> {
     type Error = DeError;
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.note(Shape::Any);
         match self.kind()? {
             Kind::Nil => visitor.visit_unit(),
             Kind::Symbol => {
@@ -301,6 +341,7 @@ impl<'de> de::Deserializer<'de> for De<'_> {
     }
 
     fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.note(Shape::Bool);
         visitor.visit_bool(self.env.is_not_nil(self.value))
     }
 
@@ -325,6 +366,7 @@ impl<'de> de::Deserializer<'de> for De<'_> {
     }
 
     fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.note(Shape::Float);
         match self.kind()? {
             Kind::Float => visitor.visit_f64(self.env.extract_float(self.value)?),
             Kind::Int => visitor.visit_f64(self.signed()? as f64),
@@ -333,13 +375,14 @@ impl<'de> de::Deserializer<'de> for De<'_> {
     }
 
     fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.note(Shape::Char);
         match self.kind()? {
             Kind::Int => {
                 let c = u32::try_from(self.unsigned()?).ok().and_then(char::from_u32);
                 visitor.visit_char(c.ok_or_else(|| DeError::msg("integer is not a valid character"))?)
             }
             Kind::Str => {
-                let s = self.env.string(self.value)?;
+                let s = self.text()?;
                 let mut chars = s.chars();
                 match (chars.next(), chars.next()) {
                     (Some(c), None) => visitor.visit_char(c),
@@ -355,8 +398,12 @@ impl<'de> de::Deserializer<'de> for De<'_> {
     }
 
     fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.note(Shape::Text);
+        if let Some(KeyId::Text(bytes)) = self.already_read() {
+            return visitor.visit_string(utf8(bytes)?);
+        }
         match self.kind()? {
-            Kind::Str => visitor.visit_string(self.env.string(self.value)?),
+            Kind::Str => visitor.visit_string(self.text()?),
             _ => Err(self.mismatch("string")),
         }
     }
@@ -366,8 +413,11 @@ impl<'de> de::Deserializer<'de> for De<'_> {
     }
 
     fn deserialize_byte_buf<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.note(Shape::Text);
         match self.kind()? {
-            Kind::Str => visitor.visit_byte_buf(self.env.string_bytes(self.value)?),
+            Kind::Str => visitor.visit_byte_buf(self.env.string_bytes(self.value)?.ok_or_else(|| {
+                DeError::msg("multibyte string with raw bytes has no UTF-8 form; pass a unibyte string")
+            })?),
             _ => Err(self.mismatch("string")),
         }
     }
@@ -389,10 +439,12 @@ impl<'de> de::Deserializer<'de> for De<'_> {
     }
 
     fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.note(Shape::Compound);
         visitor.visit_seq(self.seq()?)
     }
 
     fn deserialize_tuple<V: Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value> {
+        self.note(Shape::Compound);
         let mut seq = self.seq()?;
         let value = visitor.visit_seq(&mut seq)?;
         seq.expect_end(len)?;
@@ -409,6 +461,7 @@ impl<'de> de::Deserializer<'de> for De<'_> {
     }
 
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.note(Shape::Compound);
         visitor.visit_map(self.alist()?)
     }
 
@@ -418,6 +471,7 @@ impl<'de> de::Deserializer<'de> for De<'_> {
         fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value> {
+        self.note(Shape::Compound);
         visitor.visit_map(self.plist(fields)?)
     }
 
@@ -427,6 +481,7 @@ impl<'de> de::Deserializer<'de> for De<'_> {
         variants: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value> {
+        self.note(Shape::Enum);
         let (name, rest) = if let Some(name) = keyword_name(self.env, self.value)? {
             (name, None)
         } else if self.kind()? == Kind::Cons {
@@ -534,25 +589,195 @@ impl<'de> de::MapAccess<'de> for Plist<'_> {
     }
 }
 
+/// How the key type of an alist reads its value: which `deserialize_*` method
+/// it calls. Two keys that differ in Lisp can be the same key for one type and
+/// not for another, for example `a` and `"a"`.
+#[derive(Clone, Copy)]
+enum Shape {
+    Any,
+    Bool,
+    Int,
+    Float,
+    Char,
+    Text,
+    Compound,
+    Enum,
+    /// An element of a compound key, whose type is not known.
+    Exact,
+}
+
+/// What the alist and the deserializer of its current key tell each other.
+#[derive(Default)]
+struct Probe {
+    /// Known once a key has been decoded, and the same for all keys.
+    shape: Cell<Option<Shape>>,
+    /// The content of the current key, so that it is not read twice.
+    read: RefCell<Option<KeyId>>,
+}
+
+/// The identity of an alist key. Keys with the same `KeyId` give the same Rust
+/// value. The reverse does not hold for all types: see `key_id`.
+#[derive(Hash)]
+enum KeyId {
+    Nil,
+    True,
+    Int(bool, u128),
+    Float(u64),
+    Text(Vec<u8>),
+    Symbol(String),
+    List(Vec<KeyId>),
+    /// A list with a keyword as its head, or for an enum the keyword alone.
+    Tagged(Vec<KeyId>),
+}
+
+/// The identity of `value` as a key that is read as `shape` says, or `None` if
+/// it has none. The key type then gets the value and accepts or rejects it.
+///
+/// The elements of a compound key are compared as they are in Lisp, because
+/// their types are not known here; only lists and vectors are the same.
+fn key_id(env: &Env, value: Value, shape: Option<Shape>, depth: usize) -> Result<Option<KeyId>> {
+    let kind = kind_of(env, value)?;
+    if kind == Kind::Nil {
+        return Ok(Some(KeyId::Nil));
+    }
+    let Some(shape) = shape else {
+        return Ok(None);
+    };
+    let int = || Ok(env.extract_big(value)?.map(|(negative, magnitude)| KeyId::Int(negative, magnitude)));
+    let text = || Ok(env.string_bytes(value)?.map(KeyId::Text));
+    match (shape, kind) {
+        (Shape::Bool, _) => Ok(Some(KeyId::True)),
+        (Shape::Int | Shape::Any | Shape::Exact | Shape::Char, Kind::Int) => int(),
+        (Shape::Float | Shape::Any | Shape::Exact, Kind::Float) => {
+            Ok(Some(KeyId::Float(env.extract_float(value)?.to_bits())))
+        }
+        (Shape::Float, Kind::Int) => {
+            let n = De { env, value, depth, probe: None }.signed();
+            Ok(ok_or_exit(n)?.map(|n| KeyId::Float((n as f64).to_bits())))
+        }
+        (Shape::Text | Shape::Any | Shape::Exact, Kind::Str) => text(),
+        (Shape::Char, Kind::Str) => {
+            let text = ok_or_exit(De { env, value, depth, probe: None }.text())?.unwrap_or_default();
+            let mut chars = text.chars();
+            Ok(match (chars.next(), chars.next()) {
+                (Some(c), None) => Some(KeyId::Int(false, u128::from(u32::from(c)))),
+                _ => None,
+            })
+        }
+        (Shape::Any, Kind::Symbol) => {
+            let name = env.symbol_name(value)?;
+            Ok(Some(if name == "t" { KeyId::True } else { KeyId::Text(name.into_bytes()) }))
+        }
+        (Shape::Exact, Kind::Symbol) => Ok(Some(KeyId::Symbol(env.symbol_name(value)?))),
+        (Shape::Enum, Kind::Symbol) => {
+            Ok(keyword_name(env, value)?.map(|name| KeyId::Tagged(vec![KeyId::Symbol(format!(":{name}"))])))
+        }
+        (Shape::Any | Shape::Exact | Shape::Compound | Shape::Enum, Kind::Cons | Kind::Vector) => {
+            list_id(env, value, depth)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The identity of a list or vector.
+fn list_id(env: &Env, value: Value, depth: usize) -> Result<Option<KeyId>> {
+    if depth >= MAX_DEPTH {
+        return Ok(None);
+    }
+    let Some(mut seq) = ok_or_exit(De { env, value, depth, probe: None }.seq())? else {
+        return Ok(None);
+    };
+    // A list with a keyword as its head can be a plist or an enum. A vector
+    // cannot, so the two must not be taken for the same key.
+    let is_list = matches!(seq.src, Src::List(_));
+    let mut tagged = false;
+    let mut ids = Vec::new();
+    while let Some(element) = seq.next_value()? {
+        if is_list && ids.is_empty() {
+            tagged = keyword_name(env, element)?.is_some();
+        }
+        match key_id(env, element, Some(Shape::Exact), depth + 1)? {
+            Some(id) => ids.push(id),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(if tagged { KeyId::Tagged(ids) } else { KeyId::List(ids) }))
+}
+
+/// `None` in place of an error of the value; a pending exit stays an error.
+fn ok_or_exit<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(DeError::Exit) => Err(DeError::Exit),
+        Err(DeError::Msg { .. }) => Ok(None),
+    }
+}
+
+/// The keys an alist has returned, as 128-bit hashes: a copy of every key would
+/// make a large alist noticeably slower to decode. The hash is keyed at random,
+/// so no input can be made to collide.
+#[derive(Default)]
+struct Seen {
+    hashes: HashSet<u128>,
+    hashers: [RandomState; 2],
+}
+
+impl Seen {
+    /// Add `id`; false if it was there already.
+    fn insert(&mut self, id: &KeyId) -> bool {
+        let [high, low] = self.hashers.each_ref().map(|hasher| u128::from(hasher.hash_one(id)));
+        self.hashes.insert(high << 64 | low)
+    }
+}
+
+/// The entries of an alist. As with `alist-get`, the first of several entries
+/// with the same key counts: the others are skipped, their values unread.
 struct Alist<'e> {
     env: &'e Env,
     depth: usize,
     cur: Value,
     value: Option<Value>,
+    probe: Probe,
+    seen: Seen,
+}
+
+impl Alist<'_> {
+    fn key_id(&self, key: Value) -> Result<Option<KeyId>> {
+        key_id(self.env, key, self.probe.shape.get(), self.depth + 1)
+    }
 }
 
 impl<'de> de::MapAccess<'de> for Alist<'_> {
     type Error = DeError;
 
     fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>> {
-        let Some(entry) = pop(self.env, &mut self.cur)? else {
-            return Ok(None);
+        // The seed can be used only once, so a duplicate must be known as one
+        // before the key is decoded.
+        let (key, id) = loop {
+            let Some(entry) = pop(self.env, &mut self.cur)? else {
+                return Ok(None);
+            };
+            if kind_of(self.env, entry)? != Kind::Cons {
+                return Err(DeError::msg("alist entry must be a cons"));
+            }
+            let key = self.env.car(entry)?;
+            let id = self.key_id(key)?;
+            if id.as_ref().is_none_or(|id| self.seen.insert(id)) {
+                self.value = Some(self.env.cdr(entry)?);
+                break (key, id);
+            }
         };
-        if kind_of(self.env, entry)? != Kind::Cons {
-            return Err(DeError::msg("alist entry must be a cons"));
+        let first = self.probe.shape.get().is_none();
+        self.probe.read.replace(id);
+        let de = De { probe: Some(&self.probe), ..child(self.env, key, self.depth)? };
+        let decoded = seed.deserialize(de)?;
+        if first {
+            // Only now is it known how the type reads its keys.
+            if let Some(id) = self.key_id(key)? {
+                self.seen.insert(&id);
+            }
         }
-        self.value = Some(self.env.cdr(entry)?);
-        seed.deserialize(child(self.env, self.env.car(entry)?, self.depth)?).map(Some)
+        Ok(Some(decoded))
     }
 
     fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value> {
@@ -629,7 +854,7 @@ mod tests {
     use crate::ffi::fake::Fake;
     use serde::Deserialize;
     use serde::de::DeserializeOwned;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::path::PathBuf;
 
     fn de<T: DeserializeOwned>(text: &str) -> Result<T, String> {
@@ -701,27 +926,66 @@ mod tests {
         assert_eq!(de::<Option<i32>>("3"), Ok(Some(3)));
     }
 
+    #[derive(Debug, PartialEq)]
+    struct Raw(Vec<u8>);
+
+    impl<'de> Deserialize<'de> for Raw {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl serde::de::Visitor<'_> for V {
+                type Value = Raw;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("bytes")
+                }
+                fn visit_byte_buf<E>(self, v: Vec<u8>) -> Result<Raw, E> {
+                    Ok(Raw(v))
+                }
+            }
+            d.deserialize_byte_buf(V)
+        }
+    }
+
     #[test]
     fn bytes_from_unibyte_and_multibyte_strings() {
-        #[derive(Debug, PartialEq)]
-        struct Raw(Vec<u8>);
-        impl<'de> Deserialize<'de> for Raw {
-            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                struct V;
-                impl serde::de::Visitor<'_> for V {
-                    type Value = Raw;
-                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                        f.write_str("bytes")
-                    }
-                    fn visit_byte_buf<E>(self, v: Vec<u8>) -> Result<Raw, E> {
-                        Ok(Raw(v))
-                    }
-                }
-                d.deserialize_byte_buf(V)
-            }
-        }
         assert_eq!(de::<Raw>("#b(0 200 255)"), Ok(Raw(vec![0, 200, 255])));
         assert_eq!(de::<Raw>("\"é\""), Ok(Raw(vec![0xC3, 0xA9])));
+    }
+
+    #[test]
+    fn strings_that_are_not_utf_8_are_errors() {
+        let not_utf_8 = "string is not valid UTF-8";
+        assert_eq!(de::<String>("#b(97 98)"), Ok("ab".into()));
+        assert_eq!(de::<String>("#b(195 169)"), Ok("é".into()), "a unibyte string may hold UTF-8");
+        assert_eq!(de::<String>("#b(97 233)"), Err(not_utf_8.into()));
+        assert_eq!(de::<String>("#r(97 233)"), Err(not_utf_8.into()));
+        assert_eq!(de::<PathBuf>("#b(233)"), Err(not_utf_8.into()));
+        assert_eq!(de::<char>("#b(233)"), Err(not_utf_8.into()));
+        assert_eq!(de::<char>("#r(233)"), Err(not_utf_8.into()));
+        assert_eq!(de::<Match>("(:path #r(47 233) :line-number 1)"), Err(format!("at :path: {not_utf_8}")));
+    }
+
+    #[test]
+    fn bytes_from_a_multibyte_string_with_raw_bytes_are_an_error() {
+        assert_eq!(
+            de::<Raw>("#r(97 233)"),
+            Err("multibyte string with raw bytes has no UTF-8 form; pass a unibyte string".into())
+        );
+    }
+
+    #[test]
+    fn a_quit_while_a_string_is_read_stays_pending() {
+        use super::DeError;
+        for text in ["#r(97 233)", "\"ab\""] {
+            let mut fake = Fake::new();
+            let value = fake.read(text);
+            let env = fake.env();
+            // The exit is there before the string functions are called; Emacs
+            // makes them do nothing then.
+            env.signal(env.intern("quit").unwrap(), env.intern("nil").unwrap());
+            assert!(matches!(from_lisp::<String>(&env, value), Err(DeError::Exit)));
+            assert!(env.string_bytes(value).is_err());
+            assert_eq!(fake.pending().as_deref(), Some("(quit . nil)"));
+        }
     }
 
     #[test]
@@ -749,6 +1013,131 @@ mod tests {
         assert_eq!(de::<BTreeMap<String, i32>>("#h(\"a\" 1 \"b\" 2)"), Ok(expected));
         assert_eq!(de::<BTreeMap<String, i32>>("nil"), Ok(BTreeMap::new()));
         assert_eq!(de::<BTreeMap<String, i32>>("(1 2)"), Err("alist entry must be a cons".into()));
+    }
+
+    #[test]
+    fn the_first_of_duplicate_alist_keys_wins() {
+        let expected: BTreeMap<String, i32> = [("a".to_string(), 1), ("b".to_string(), 2)].into();
+        let text = r#"(("a" . 1) ("b" . 2) ("a" . 3) ("b" . 4) ("a" . 5))"#;
+        assert_eq!(de::<BTreeMap<String, i32>>(text), Ok(expected.clone()));
+        assert_eq!(de::<HashMap<String, i32>>(text), Ok(expected.clone().into_iter().collect()));
+        // `gethash' of the default test finds neither of two equal strings.
+        assert_eq!(de::<BTreeMap<String, i32>>(r#"#h("a" 1 "b" 2 "a" 3)"#), Ok(expected));
+    }
+
+    #[test]
+    fn the_value_of_a_skipped_duplicate_is_not_checked_but_its_key_is() {
+        type Map = BTreeMap<String, i32>;
+        assert_eq!(de::<Map>(r#"(("a" . 1) ("a" . "x"))"#), Ok([("a".to_string(), 1)].into()));
+        assert_eq!(de::<Map>(r#"(("a" . 1) (a . 2))"#), Err("expected string, got symbol".into()));
+        assert_eq!(de::<Map>(r#"(("a" . 1) 2)"#), Err("alist entry must be a cons".into()));
+    }
+
+    #[test]
+    fn duplicate_keys_are_those_with_the_same_rust_value() {
+        #[derive(Deserialize, Debug, PartialEq, Eq, Hash)]
+        #[serde(untagged)]
+        enum Name {
+            Text(String),
+            Number(i64),
+        }
+        #[derive(Deserialize, Debug, PartialEq, Eq, Hash)]
+        enum Color {
+            Red,
+            Gray(u8),
+        }
+        #[derive(Deserialize, Debug, PartialEq, Eq, Hash)]
+        struct Id(u64);
+
+        fn check<K: DeserializeOwned + std::fmt::Debug + Eq + std::hash::Hash>(text: &str, expected: Vec<(K, i32)>) {
+            assert_eq!(de::<HashMap<K, i32>>(text), Ok(expected.into_iter().collect()), "{text}");
+        }
+        let text = |s: &str| Name::Text(s.to_string());
+        check(r#"((a . 1) ("a" . 2) (97 . 3) (97 . 4))"#, vec![(text("a"), 1), (Name::Number(97), 3)]);
+        check(r#"(("a" . 1) (a . 2))"#, vec![(text("a"), 1)]);
+        check(r#"(("é" . 1) (#b(195 169) . 2))"#, vec![("é".to_string(), 1)]);
+        check(
+            "((:red . 1) ((:red) . 2) ((:gray 5) . 3) ((:gray 6) . 4) ((:gray 5) . 5))",
+            vec![(Color::Red, 1), (Color::Gray(5), 3), (Color::Gray(6), 4)],
+        );
+        check("((7 . 1) (8 . 2) (7 . 3))", vec![(Id(7), 1), (Id(8), 2)]);
+        check("((nil . 1) (3 . 2) (nil . 3) (3 . 4))", vec![(None, 1), (Some(3i64), 2)]);
+        check("((t . 1) (5 . 2) (nil . 3) (nil . 4))", vec![(true, 1), (false, 3)]);
+        check(r#"((?a . 1) ("a" . 2) ("b" . 3) (?b . 4))"#, vec![('a', 1), ('b', 3)]);
+        check(
+            r#"(((1 "a") . 1) ((1 "b") . 2) ((1 "a") . 3) ([1 "b"] . 4))"#,
+            vec![((1, "a".to_string()), 1), ((1, "b".to_string()), 2)],
+        );
+    }
+
+    #[test]
+    fn keys_that_differ_for_the_type_are_kept_and_bad_ones_rejected() {
+        type Lists = HashMap<Option<Vec<i32>>, i32>;
+        assert_eq!(de::<Lists>("((nil . 1) ([] . 2))"), Ok([(None, 1), (Some(vec![]), 2)].into()));
+        type Pairs = HashMap<(String, i32), i32>;
+        assert_eq!(
+            de::<Pairs>(r#"((("a" 1) . 1) ((a 1) . 2))"#),
+            Err("at [0]: expected string, got symbol".to_string())
+        );
+        // One is a plist, the other a vector, which is no struct.
+        #[derive(Deserialize, Debug, PartialEq, Eq, Hash)]
+        struct Point {
+            x: i32,
+        }
+        let keys = |text: &str| de::<HashMap<Point, i32>>(text);
+        assert_eq!(
+            keys("(((:x 1) . 1) ((:x 2) . 2) ((:x 1) . 3))"),
+            Ok([(Point { x: 1 }, 1), (Point { x: 2 }, 2)].into())
+        );
+        assert_eq!(keys("(((:x 1) . 1) ([:x 1] . 2))"), Err("expected plist, got vector".into()));
+        assert_eq!(
+            de::<HashMap<u8, i32>>("((1 . 1) (2 . 2) (257 . 3))"),
+            Err("integer 257 out of range for u8".into())
+        );
+        assert_eq!(de::<HashMap<String, i32>>(r#"(("a" . 1) (#b(255) . 2))"#), Err("string is not valid UTF-8".into()));
+    }
+
+    #[test]
+    fn duplicates_are_skipped_for_every_type_read_from_an_alist() {
+        // serde reads a struct with a flattened field as a map.
+        #[derive(Deserialize, Debug, PartialEq)]
+        struct Flat {
+            depth: i32,
+            #[serde(flatten)]
+            rest: BTreeMap<String, i32>,
+        }
+        assert_eq!(
+            de::<Flat>(r#"(("depth" . 1) ("x" . 2) ("depth" . 3) ("x" . 4))"#),
+            Ok(Flat { depth: 1, rest: [("x".to_string(), 2)].into() })
+        );
+        // The struct below sees every entry it is given, in order.
+        struct Pairs(Vec<(String, i32)>);
+        impl<'de> Deserialize<'de> for Pairs {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl<'de> serde::de::Visitor<'de> for V {
+                    type Value = Pairs;
+                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        f.write_str("pairs")
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Pairs, A::Error> {
+                        let mut pairs = Vec::new();
+                        while let Some(pair) = map.next_entry()? {
+                            pairs.push(pair);
+                        }
+                        Ok(Pairs(pairs))
+                    }
+                }
+                d.deserialize_map(V)
+            }
+        }
+        let pairs = de::<Pairs>(r#"(("b" . 1) ("a" . 2) ("b" . 3) ("c" . 4))"#).unwrap().0;
+        assert_eq!(pairs, [("b".to_string(), 1), ("a".to_string(), 2), ("c".to_string(), 4)]);
+    }
+
+    #[test]
+    fn a_duplicate_plist_key_is_an_error() {
+        assert_eq!(de::<Strict>("(:a 1 :a 2)"), Err("duplicate field `a`".into()));
     }
 
     #[test]

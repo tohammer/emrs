@@ -332,7 +332,7 @@ mod tests {
     #[test]
     fn producer_blocks_at_capacity_until_emacs_drains() {
         let core = Core::new("test", || {});
-        let actor = Actor::<Producer>::spawn(&core, ());
+        let actor = Actor::<Producer>::spawn(&core, ()).unwrap();
         let (done, finished) = mpsc::channel();
         actor.send(Job { n: 20, capacity: 4, done }, Some(1), Mode::Stream).unwrap();
 
@@ -353,7 +353,7 @@ mod tests {
     #[test]
     fn cancel_wakes_a_blocked_producer() {
         let core = Core::new("test", || {});
-        let actor = Actor::<Producer>::spawn(&core, ());
+        let actor = Actor::<Producer>::spawn(&core, ()).unwrap();
         let (done, finished) = mpsc::channel();
         actor.send(Job { n: 20, capacity: 2, done }, Some(1), Mode::Stream).unwrap();
         std::thread::sleep(Duration::from_millis(100));
@@ -372,6 +372,28 @@ mod tests {
         assert!(state.try_acquire(), "a drained slot can be reused");
         token.cancel();
         assert_eq!(state.acquire(&token), Err(StreamClosed));
+    }
+
+    #[test]
+    fn items_that_go_back_to_the_queue_still_count_against_the_capacity() {
+        let core = Core::new("test", || {});
+        let actor = Actor::<Producer>::spawn(&core, ()).unwrap();
+        let (done, finished) = mpsc::channel();
+        actor.send(Job { n: 20, capacity: 4, done }, Some(1), Mode::Stream).unwrap();
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(20));
+            let fetched = core.fetch(usize::MAX);
+            assert!(items(&fetched) <= 4, "{} items are queued", items(&fetched));
+            std::thread::sleep(Duration::from_millis(20)); // a free slot would be filled now
+            core.put_back(fetched);
+        }
+        let mut total = 0;
+        while finished.try_recv().is_err() {
+            total += items(&core.take(usize::MAX));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        total += items(&core.take(usize::MAX));
+        assert_eq!(total, 20);
     }
 
     #[test]

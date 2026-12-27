@@ -37,12 +37,19 @@ struct Shapes {
     shapes: Vec<Shape>,
 }
 
+/// Names that are not ASCII.
+#[derive(Serialize, Deserialize)]
+enum Size {
+    Maß { größe_mm: u32 },
+}
+
 #[derive(Deserialize)]
 enum TypesRequest {
     Scalars(Scalars),
     Shapes(Shapes),
     Shape(Shape),
     Bytes(ByteBuf),
+    Size(Size),
 }
 
 struct Types;
@@ -63,6 +70,7 @@ impl Service for Types {
             TypesRequest::Shapes(v) => reply.ok(v),
             TypesRequest::Shape(v) => reply.ok(v),
             TypesRequest::Bytes(v) => reply.ok(v),
+            TypesRequest::Size(v) => reply.ok(v),
         }
     }
 }
@@ -103,11 +111,14 @@ enum ProbeRequest {
     Emit(u32),
     Slow(u64),
     Count { n: u32, capacity: usize },
+    CountInHandler { n: u32, capacity: usize },
     Endless,
     BadReply,
     PanicReply,
+    PanicError,
     BadEvent,
     BadItem,
+    StopSelf(u64),
 }
 
 #[derive(Serialize)]
@@ -178,6 +189,16 @@ impl Service for Probe {
                     out.finish();
                 });
             }
+            // As `Count`, but later requests wait until all items are sent.
+            ProbeRequest::CountInHandler { n, capacity } => {
+                let out = reply.stream::<u32>(capacity);
+                for i in 0..n {
+                    if out.send(i).is_err() {
+                        return;
+                    }
+                }
+                out.finish();
+            }
             ProbeRequest::Endless => {
                 let out = reply.stream::<u32>(64);
                 let ctx = ctx.clone();
@@ -191,6 +212,7 @@ impl Service for Probe {
             }
             ProbeRequest::BadReply => reply.ok(Unencodable),
             ProbeRequest::PanicReply => reply.ok(Explosive),
+            ProbeRequest::PanicError => reply.err(Error::with_data("nope", Explosive)),
             ProbeRequest::BadEvent => {
                 ctx.emit(ProbeEvent::Bad(Unencodable));
                 reply.ok(());
@@ -201,6 +223,11 @@ impl Service for Probe {
                 let _ = out.send(Item::Bad);
                 let _ = out.send(Item::Good(3));
                 out.finish();
+            }
+            ProbeRequest::StopSelf(ms) => {
+                // Stay in the handler, so that the stop has to wait.
+                ctx.stop();
+                std::thread::sleep(Duration::from_millis(ms));
             }
         }
     }

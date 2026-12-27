@@ -48,7 +48,13 @@ impl Env {
         self.check().map(|()| Value(value))
     }
 
+    /// The symbol that the Lisp reader makes of `name`.
     pub(crate) fn intern(&self, name: &str) -> Res<Value> {
+        if !name.is_ascii() {
+            // `intern` of the module API takes ASCII only. It gives other
+            // names a unibyte symbol name, which no symbol in Lisp code has.
+            return self.call("intern", &[self.make_string(name)?]);
+        }
         let name = CString::new(name).expect("symbol name contains NUL");
         self.checked(raw!(self.intern(name.as_ptr())))
     }
@@ -84,7 +90,7 @@ impl Env {
 
     pub(crate) fn symbol_name(&self, symbol: Value) -> Res<String> {
         let name = self.call("symbol-name", &[symbol])?;
-        self.string(name)
+        self.string_lossy(name)
     }
 
     pub(crate) fn make_i64(&self, n: i64) -> Res<Value> {
@@ -155,21 +161,31 @@ impl Env {
         self.checked(raw!(self.make_unibyte_string(bytes.as_ptr() as *const c_char, bytes.len() as isize)))
     }
 
-    /// UTF-8 contents of a Lisp string, as Emacs encodes them.
-    pub(crate) fn string_bytes(&self, value: Value) -> Res<Vec<u8>> {
+    /// Contents of a Lisp string: the bytes of a unibyte string, which may be
+    /// any, and the UTF-8 form of a multibyte string. `Ok(None)` for a
+    /// multibyte string with raw bytes, which has no such form. `value` must
+    /// be a string; for any other value the result is `Ok(None)` too.
+    pub(crate) fn string_bytes(&self, value: Value) -> Res<Option<Vec<u8>>> {
         let mut len: isize = 0;
         raw!(self.copy_string_contents(value.0, std::ptr::null_mut(), &mut len));
-        self.check()?;
+        if self.exit_pending() {
+            // Emacs signals `wrong-type-argument' for raw bytes. Anything
+            // else, a quit above all, stays pending.
+            let cleared = self.clear_signal_if(|symbol| self.is_symbol(symbol, "wrong-type-argument"));
+            return if cleared.is_some() { Ok(None) } else { Err(Exit) };
+        }
         let mut buf = vec![0u8; len as usize];
         raw!(self.copy_string_contents(value.0, buf.as_mut_ptr() as *mut c_char, &mut len));
         self.check()?;
         buf.truncate((len as usize).saturating_sub(1)); // drop the trailing NUL
-        Ok(buf)
+        Ok(Some(buf))
     }
 
-    pub(crate) fn string(&self, value: Value) -> Res<String> {
+    /// Text of a Lisp string for names and messages, with U+FFFD for what is
+    /// not UTF-8. Never use it for data: the result can name something else.
+    pub(crate) fn string_lossy(&self, value: Value) -> Res<String> {
         let bytes = self.string_bytes(value)?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Ok(bytes.map_or_else(|| "\u{FFFD}".to_string(), |bytes| String::from_utf8_lossy(&bytes).into_owned()))
     }
 
     pub(crate) fn vec_size(&self, vector: Value) -> Res<isize> {
@@ -222,5 +238,44 @@ impl Env {
     /// Discard a pending non-local exit.
     pub(crate) fn clear_exit(&self) {
         raw!(self.non_local_exit_clear());
+    }
+
+    /// True while a non-local exit is pending.
+    pub(crate) fn exit_pending(&self) -> bool {
+        self.check().is_err()
+    }
+
+    /// Clear a pending signal if `clearable` accepts its symbol. Any other
+    /// exit stays pending, and so does every throw. Returns the symbol of a
+    /// cleared signal.
+    fn clear_signal_if(&self, clearable: impl FnOnce(Value) -> Res<bool>) -> Option<Value> {
+        let (mut symbol, mut data) = (std::ptr::null_mut(), std::ptr::null_mut());
+        if raw!(self.non_local_exit_get(&mut symbol, &mut data)) != sys::FUNCALL_EXIT_SIGNAL {
+            return None;
+        }
+        self.clear_exit();
+        match clearable(Value(symbol)) {
+            Ok(true) => Some(Value(symbol)),
+            Ok(false) => {
+                self.signal(Value(symbol), Value(data));
+                None
+            }
+            // `clearable` left an exit of its own.
+            Err(Exit) => None,
+        }
+    }
+
+    fn is_symbol(&self, value: Value, name: &str) -> Res<bool> {
+        let symbol = self.intern(name)?;
+        Ok(raw!(self.eq(value.0, symbol.0)))
+    }
+
+    /// Clear a pending Lisp error and return the name of its symbol. A quit
+    /// or a throw stays pending: it must reach Emacs.
+    pub(crate) fn clear_error(&self) -> Option<String> {
+        let symbol = self.clear_signal_if(|symbol| {
+            Ok(!self.is_symbol(symbol, "quit")? && !self.is_symbol(symbol, "minibuffer-quit")?)
+        })?;
+        self.symbol_name(symbol).ok()
     }
 }

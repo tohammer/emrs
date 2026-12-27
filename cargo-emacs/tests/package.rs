@@ -67,6 +67,42 @@ fn unknown_target_fails_before_cargo_runs() {
     }
 }
 
+/// Cargo can take a target without a platform name from its configuration. The wrapper builds for the host instead, so
+/// that the test needs no other standard library; Cargo still uses the directory of the target.
+#[cfg(unix)]
+#[test]
+fn configured_target_without_a_platform_name_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::cdylib("pkg-config-target");
+    let wrapper = fixture.path("wrapper.sh");
+    let script = "#!/bin/sh\nrustc=$1; shift\nfor a; do\n  shift\n  if [ \"$a\" = --target ]; then skip=1; continue; fi\n  \
+                  if [ -n \"$skip\" ]; then skip=; continue; fi\n  set -- \"$@\" \"$a\"\ndone\nexec \"$rustc\" \"$@\"\n";
+    std::fs::write(&wrapper, script).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir(fixture.path(".cargo")).unwrap();
+    let config = format!("[build]\ntarget = \"x86_64-apple-darwin\"\nrustc-wrapper = \"{}\"\n", wrapper.display());
+    std::fs::write(fixture.path(".cargo/config.toml"), config).unwrap();
+
+    let output = fixture.run(&["package"]);
+    let err = stderr(&output);
+    assert!(fixture.path("target/x86_64-apple-darwin/release").exists(), "{err}");
+    assert_eq!(output.status.code(), Some(1), "{}{err}", stdout(&output));
+    assert!(err.contains("x86_64-apple-darwin") && err.contains("--platform"), "{err}");
+    assert!(!fixture.path("target/emacs").exists());
+
+    let printed = printed_path(&fixture.run(&["package", "--platform", "macos-x86_64"]));
+    assert!(same_file(&printed, &fixture.path(&format!("target/emacs/dist/fixture-mod-module-macos-x86_64.{EXT}"))));
+}
+
+/// A target directory given in another way than Cargo reports it is still the one of the host.
+#[test]
+fn relative_target_dir_is_the_hosts() {
+    let fixture = Fixture::cdylib("pkg-target-dir");
+    let printed = printed_path(&fixture.run(&["package", "--target-dir", "./out"]));
+    assert!(same_file(&printed, &fixture.path(&format!("out/emacs/dist/fixture-mod-module-{HOST_PLATFORM}.{EXT}"))));
+}
+
 #[test]
 fn invalid_platform_is_a_usage_error() {
     let fixture = Fixture::cdylib("pkg-badplatform");
