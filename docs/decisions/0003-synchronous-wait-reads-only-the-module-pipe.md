@@ -89,10 +89,11 @@ A pause may have kept an answer waiting that came in time. At the deadline the
 wait therefore looks through all that is queued (`emrs--drain-late`). Fetches
 of `emrs-drain-max` would not do: producers go on between them, so the wait
 could not tell when it is past what was queued at the deadline. It fetches up
-to 5,000 deliveries. If there are more and these were stream items only, the
-capacities limit the rest, and the next fetch takes it all; that one ends
-whatever the producers do. No capacity limits events, so with events among
-them the fetches go on for at most 0.5 s.
+to 5,000 deliveries, and twice as many each time as long as a full fetch
+brought stream items only. The capacities limit those, so a fetch soon takes
+more than producers can have queued. No capacity limits events, and they may
+be queued behind the items; once a fetch brings anything but items, the search
+ends after 0.5 s in all.
 
 Deadline and pauses use `emrs--time`, which never goes back. Emacs Lisp offers
 no monotonic clock, and with `float-time` a system clock set back by N seconds
@@ -108,8 +109,8 @@ outside.
 
 - A timeout is exceeded by at most one drain of `emrs-drain-max` deliveries
   and their callbacks. Inside a callback it is the time to convert what is
-  queued at the deadline, without callbacks: about 0.03 s with 8,000 numbers in
-  flight, 0.2 s with 100,000 and 2 s with 1,000,000; with events, 0.5 s and one
+  queued at the deadline, without callbacks: about 0.05 s with 8,000 numbers in
+  flight, 0.5 s with 100,000 and 3 s with 1,000,000; with events, 0.5 s and one
   fetch. An answer behind more events than that is missed. `C-g` acts after it.
 - If the system clock is set forward during a wait, a timeout comes early by as
   much. This looks the same as a long timer or a suspended machine. Timers and

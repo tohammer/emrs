@@ -61,7 +61,7 @@ data `(KIND MESSAGE DATA)` on failure.
   answer can be noticed late: by up to a tenth of the waiting time, at most
   0.1 s, for each `emrs-drain-max` items in flight. This limits how many items
   pile up in Emacs meanwhile. An answer that is there at the timeout is still
-  returned. Looking for it can exceed the timeout: by about 0.2 s with 100,000
+  returned. Looking for it can exceed the timeout: by about 0.5 s with 100,000
   items in flight, and by 0.5 s if services emit very many events.
 - A request waits until the instance has handled the earlier ones. If a
   handler sends a long stream itself, a call to the same instance from

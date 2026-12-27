@@ -893,6 +893,32 @@ items arrive in order in the end."
         (should (emrs-test--wait (lambda () (= (length events) 100000)) 60))
         (should (equal (nreverse events) (number-sequence 0 99999)))))))
 
+(ert-deftest emrs-test-timeout-with-events-behind-a-full-stream ()
+  ;; The first 5,000 deliveries are items of a stream, whose capacity limits
+  ;; them.  The events behind them have no limit.
+  (emrs-test--with-instance (slow "probe" :ok)
+    (let ((events 0) (kind nil) (elapsed nil) (stream nil)
+          ;; Let the services queue deliveries without fetching any.
+          (block (lambda (seconds)
+                   (let ((end (+ (float-time) seconds)))
+                     (while (< (float-time) end))))))
+      (emrs-test--with-instance (inst "probe" :ok :on-event (lambda (&rest _) (cl-incf events)))
+        (emrs-call slow '(:echo "outer")
+                   (lambda (_reply _err)
+                     (setq stream (emrs-call-stream inst '(:count :n 100000000 :capacity 16384)))
+                     (funcall block 0.3)
+                     (emrs-send inst '(:emit 20000))
+                     (funcall block 0.5)
+                     (let ((start (float-time)))
+                       (setq kind (car (emrs-test--error
+                                        (lambda () (emrs-call-sync slow '(:slow 1000) 0.05))))
+                             elapsed (- (float-time) start)))
+                     (emrs-cancel stream)))
+        (should (emrs-test--wait (lambda () elapsed) 20))
+        (should (eq kind 'timeout))
+        (should (< elapsed 4))
+        (should (emrs-test--wait (lambda () (= events 20000)) 60))))))
+
 (ert-deftest emrs-test-cancelled-stream-does-not-end-backpressure ()
   ;; The answer of INST is behind a stream of its handler, so the wait may
   ;; not pause for long, until a timer cancels that stream.
