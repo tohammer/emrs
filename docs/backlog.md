@@ -147,11 +147,6 @@ Origin: full review of emrs, quarry and emrs-dirdiff, 2026-12-26. Its other
 findings are fixed on the branch `fix/review-2026-12-26`; these wait for a
 decision or were found while fixing.
 
-- **To decide: duplicate alist keys resolve the opposite way from Lisp**
-  (`emrs/src/convert/de.rs`, `MapAccess for Alist`). The last entry wins;
-  `alist-get` takes the first, and pushing an override onto the front is a
-  common idiom. A duplicate plist key is an error instead. Recommended:
-  the first wins; document it in spec 8.3 and `reference.md`.
 - **A timer that polls with `accept-process-output` while a callback is in
   a synchronous wait** gets nothing until that callback returns. It must
   use the synchronous functions (documented, ADR 0003).
