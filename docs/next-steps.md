@@ -19,7 +19,7 @@ and quarry both load their modules through `emrs-install.el`.
   inputs or to the asset layout of ADR 0004 breaks them. Change both only
   in a compatible way, or with a new ADR and a note in
   `docs/user/distributing.md`.
-- An emrs release moves the `v0.3.1` pins to the new tag (README quick
+- An emrs release moves the `v0.4.0` pins to the new tag (README quick
   start: dependency, `cargo install`, `git clone`;
   `docs/user/distributing.md`: release workflow), then `master` to the
   next `-snapshot` version.

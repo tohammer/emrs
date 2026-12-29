@@ -1,6 +1,6 @@
 [package]
 name = "emrs"
-version = "0.4.0-snapshot"
+version = "0.4.0"
 description = "Message-passing services for Emacs dynamic modules"
 edition.workspace = true
 rust-version.workspace = true

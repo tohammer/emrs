@@ -40,7 +40,7 @@ Requirements: Rust 1.85 or later, Emacs 30.1 or later, Git.
 1. Install `cargo emacs`:
 
    ```sh
-   cargo install --git https://github.com/tohammer/emrs --tag v0.3.1 cargo-emacs
+   cargo install --git https://github.com/tohammer/emrs --tag v0.4.0 cargo-emacs
    ```
 
 2. Create a library crate:
@@ -57,7 +57,7 @@ Requirements: Rust 1.85 or later, Emacs 30.1 or later, Git.
    crate-type = ["cdylib"]
 
    [dependencies]
-   emrs = { git = "https://github.com/tohammer/emrs", tag = "v0.3.1" }
+   emrs = { git = "https://github.com/tohammer/emrs", tag = "v0.4.0" }
    serde = { version = "1", features = ["derive"] }
    ```
 
@@ -107,7 +107,7 @@ Requirements: Rust 1.85 or later, Emacs 30.1 or later, Git.
 6. Get `emrs.el` of the same release and call the service:
 
    ```sh
-   git clone --depth 1 --branch v0.3.1 https://github.com/tohammer/emrs ../emrs
+   git clone --depth 1 --branch v0.4.0 https://github.com/tohammer/emrs ../emrs
    emacs -Q --batch -L ../emrs/elisp -L target/emacs --eval '
      (progn
        (require (quote emrs))
