@@ -2,7 +2,8 @@
 
 Date: 2026-10-17
 Status: accepted; the platform list is amended by ADR 0007, the `-dev`
-example is replaced by `-snapshot` in ADR 0008
+example is replaced by `-snapshot` in ADR 0008; amended 2026-12-29 for
+repositories with several modules
 
 ## Context
 
@@ -41,6 +42,14 @@ Emacs has no built-in tool to unpack archives on every platform.
 - The release contains `SHA256SUMS` in the format of `sha256sum`, one line
   per asset. The installer verifies the download against it. The user chose
   this on 2026-10-17.
+
+## Amendment of 2026-12-29: several modules in one repository
+
+A repository has one release per tag, so its modules are released together:
+they have the same version, their assets differ in `<name>`, and the one
+`SHA256SUMS` lists the files of all of them. The workflow takes them in one
+call (input `packages`), since a published release can be immutable and a
+later call could not complete it.
 
 ## Consequences
 

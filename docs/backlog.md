@@ -161,9 +161,6 @@ decision or were found while fixing.
   handler is still sending, and Lisp can fetch for one instance only, so
   that other producers stay blocked. This changes the module interface
   and needs a spec. No known user calls synchronously from a callback.
-- **Two modules in one repository** collide on artifact names and
-  `SHA256SUMS` when the release workflow is called twice in one run.
-  Support or document it.
 - **Not run:** the changed workflows on GitHub, the redirect of cargo's
   messages through `cmdproxy` on Windows, the SIGPIPE handling on macOS.
 - **`actions/checkout`, `setup-python` and the artifact actions** are not

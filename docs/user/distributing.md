@@ -7,6 +7,7 @@ build where no file fits.
 
 - [Version the module](#version-the-module)
 - [Publish a release with the workflow](#publish-a-release-with-the-workflow)
+- [Several modules in one repository](#several-modules-in-one-repository)
 - [Load the module in the package](#load-the-module-in-the-package)
 - [Release layout](#release-layout)
 - [`cargo emacs package`](#cargo-emacs-package)
@@ -86,6 +87,30 @@ variables set; it must not rebuild the module:
 A `rust-toolchain.toml` in the module's repository overrides the input
 `rust-toolchain`; it must then list the targets of the platforms built.
 
+## Several modules in one repository
+
+A tag has one release with one `SHA256SUMS`, so release all modules with one
+call of the workflow, naming their packages in `packages` instead of
+`package`:
+
+```yaml
+    with:
+      packages: '["foo", "foo-extras"]'
+      publish: ${{ startsWith(github.ref, 'refs/tags/v') }}
+```
+
+- All packages must have the same `version`, also in runs that do not
+  publish.
+- The module names must differ, since they name the files.
+- Each module is built and tested on every platform; `test-command` runs once
+  per file and can tell them apart by `EMRS_MODULE_NAME`.
+- Do not publish from a second call: it fails when the release's
+  `SHA256SUMS` lists files it does not have. Calls that only build and test,
+  for example with another `rust-toolchain`, can run beside each other.
+
+Each package registers its own module, with the same `:url`, and sets
+`:package` for local builds.
+
 ## Load the module in the package
 
 1. Register the module once, at top level of the package's main file:
@@ -131,7 +156,7 @@ checkout.
 
 ## Release layout
 
-A release holds one file per platform and a checksum file:
+A release holds one file per module and platform and one checksum file:
 
 ```text
 <name>-module-linux-x86_64.so
@@ -175,6 +200,7 @@ Inputs of `module-release.yml`:
 | Input | Default | Description |
 |---|---|---|
 | `package` | `""` | Cargo package of the module; empty for the package in `working-directory` |
+| `packages` | `""` | JSON array of the Cargo packages of several modules, instead of `package` |
 | `working-directory` | `"."` | Where Cargo runs |
 | `platforms` | all four | JSON array, for example `'["linux-x86_64", "macos-aarch64"]'` |
 | `emacs-versions` | `'["30.1", "31.1"]'` | Emacs versions for the tests on Linux and macOS; Windows uses 30.1 |
