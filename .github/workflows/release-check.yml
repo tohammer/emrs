@@ -1,6 +1,6 @@
-# Runs the reusable module release workflow on the example `echo` without
-# publishing, so changes to it, to cargo-emacs or to emrs are tested on every
-# platform it builds for.
+# Runs the reusable module release workflow on the examples `echo` and `grep`,
+# released together, without publishing, so changes to it, to cargo-emacs or to
+# emrs are tested on every platform it builds for.
 
 name: Release check
 
@@ -10,6 +10,7 @@ on:
       - "cargo-emacs/**"
       - "emrs/**"
       - "examples/echo/**"
+      - "examples/grep/**"
       - "elisp/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -21,6 +22,7 @@ on:
       - "cargo-emacs/**"
       - "emrs/**"
       - "examples/echo/**"
+      - "examples/grep/**"
       - "elisp/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -32,19 +34,49 @@ permissions:
   contents: read
 
 jobs:
-  echo:
+  examples:
     uses: ./.github/workflows/module-release.yml
     with:
-      package: echo-rs
+      packages: '["echo-rs", "grep-rs"]'
       cargo-emacs: path:cargo-emacs
       publish: false
       test-command: |
-        emacs --batch --module-assertions -L "$EMRS_EL_DIR" -L "$EMRS_MODULE_DIR" --eval '
-          (progn
-            (require (quote emrs))
-            (let* ((e (emrs-start (quote echo-rs) "echo" nil))
-                   (reply (emrs-call-sync e (quote (:echo "hi")) 5.0)))
-              (unless (equal reply "hi")
-                (error "Expected \"hi\", got %S" reply))
-              (emrs-stop e)
-              (message "echo round trip: %S" reply)))'
+        case "$EMRS_MODULE_NAME" in
+          echo-rs)
+            emacs --batch --module-assertions -L "$EMRS_EL_DIR" -L "$EMRS_MODULE_DIR" --eval '
+              (progn
+                (require (quote emrs))
+                (let* ((e (emrs-start (quote echo-rs) "echo" nil))
+                       (reply (emrs-call-sync e (quote (:echo "hi")) 5.0)))
+                  (unless (equal reply "hi")
+                    (error "Expected \"hi\", got %S" reply))
+                  (emrs-stop e)
+                  (message "echo round trip: %S" reply)))' ;;
+          grep-rs)
+            emacs --batch --module-assertions -L "$EMRS_EL_DIR" -L "$EMRS_MODULE_DIR" --eval '
+              (progn
+                (require (quote emrs))
+                (let ((root (make-temp-file "emrs-grep" t)))
+                  (write-region "one\nTODO two\n" nil (expand-file-name "a.txt" root))
+                  (let* ((g (emrs-start (quote grep-rs) "grep" nil))
+                         (found (emrs-call-stream-sync g (list :grep :pattern "TODO" :root root) 10.0)))
+                    (unless (equal (mapcar (lambda (m) (plist-get m :preview)) found) (list "TODO two"))
+                      (error "Expected one match, got %S" found))
+                    (emrs-stop g)
+                    (delete-directory root t)
+                    (message "grep matches: %S" found))))' ;;
+          *)
+            echo "::error::no test for the module $EMRS_MODULE_NAME"
+            exit 1 ;;
+        esac
+
+  # One module through `package`, as most repositories call it, and a second
+  # call in the same run.
+  single:
+    uses: ./.github/workflows/module-release.yml
+    with:
+      package: echo-rs
+      platforms: '["linux-x86_64"]'
+      emacs-versions: '["31.1"]'
+      cargo-emacs: path:cargo-emacs
+      publish: false

@@ -20,7 +20,8 @@ Success:
   workflow. A pushed tag `v<version>` then produces the release assets for
   four platforms, each tested in Emacs with `--module-assertions`, and
   `SHA256SUMS`.
-- emrs's own CI runs that workflow on the example `echo` without publishing.
+- emrs's own CI runs that workflow on the examples `echo` and `grep`
+  without publishing.
 
 ## Scope
 
@@ -30,7 +31,8 @@ In:
   `SHA256SUMS`.
 - The subcommand `cargo emacs package`.
 - The reusable workflow `.github/workflows/module-release.yml`.
-- A workflow in emrs that runs it on `examples/echo` as a dry run.
+- A workflow in emrs that runs it on `examples/echo` and `examples/grep`
+  as a dry run.
 - README and architecture updates.
 
 Out:
@@ -139,6 +141,7 @@ Inputs:
 | Input | Type, default | Meaning |
 |---|---|---|
 | `package` | string, `""` | Cargo package of the module, passed as `-p`. Empty: the package in `working-directory` |
+| `packages` | string (JSON array), `""` | Cargo packages of several modules, released together; instead of `package` |
 | `working-directory` | string, `"."` | Directory of the caller's repository where Cargo runs |
 | `platforms` | string (JSON array), all four | Platforms to build, test and publish |
 | `emacs-versions` | string (JSON array), `["30.1", "31.1"]` | Emacs versions for the tests on Linux and macOS. Windows is tested with 30.1 only |
@@ -147,15 +150,30 @@ Inputs:
 | `cargo-emacs` | string, `"master"` | Where `cargo-emacs` comes from: a git ref of the emrs repository, or `path:<dir>` for a directory in the caller's checkout |
 | `rust-toolchain` | string, `"stable"` | Rust toolchain for the builds and the test jobs |
 
+A call releases the modules of `packages`, or the one of `package` or
+`working-directory`. All modules of a call have one version, so one tag, and
+one release with one `SHA256SUMS`. A repository with several modules releases
+them with one call:
+
+```yaml
+    with:
+      packages: '["foo", "foo-extras"]'
+```
+
 Jobs:
 
 1. **`prepare`** (Ubuntu). Checks out the caller's repository and reads the
-   module crate's version with `cargo metadata`. With `publish` true, the
-   workflow ref must be the tag `v<version>`; otherwise the job fails with a
-   message that names both. `platforms` must be a non-empty JSON array of
-   distinct names from the table. It outputs the version.
-2. **`build`** (one job per platform in `platforms`, on the runner from the
-   table). Installs the toolchain and its target, `cargo-emacs` as `cargo-emacs`
+   versions and module names of the packages with `cargo metadata`. Setting
+   both `package` and `packages` fails, as does a `packages` that is not a
+   non-empty JSON array of distinct, non-empty names, an unknown package,
+   packages with differing versions (also without `publish`) or two packages
+   with the same module name. With `publish` true, the workflow ref must be
+   the tag `v<version>`; otherwise the job fails with a message that names
+   both. `platforms` must be a non-empty JSON array of distinct names from
+   the table. It outputs the version, the matrices and a random prefix for
+   the call's artifact names.
+2. **`build`** (one job per module and platform in `platforms`, on the
+   runner from the table). Installs the toolchain and its target, `cargo-emacs` as `cargo-emacs`
    says, and for Linux pinned versions of zig and `cargo-zigbuild`. Runs
    `cargo emacs package --target <triple> [-p <package>] --dir $RUNNER_TEMP/dist`, with
    `--zigbuild` and the triple `<triple>.2.28` on Linux, and with `--locked`
@@ -164,10 +182,12 @@ Jobs:
    exactly one file. On Linux, the highest `GLIBC_` symbol version that
    `readelf --dyn-syms -W` reports for the file must be at most 2.28
    ([ADR 0005](../decisions/0005-linux-builds-with-zigbuild-against-glibc-2-28.md)).
-   The file is uploaded as a workflow artifact.
-3. **`test`** (one job per platform and Emacs version, on the test runner
-   from the table). Checks out the caller's repository, downloads the
-   platform's artifact, sets up Emacs (`purcell/setup-emacs`, and
+   The file is uploaded as the workflow artifact
+   `module-<id>-<package>-<platform>`, where `<id>` is the call's prefix, so
+   that several calls in one run do not collide.
+3. **`test`** (one job per module, platform and Emacs version, on the test
+   runner from the table). Checks out the caller's repository, downloads the
+   artifact of its module and platform, sets up Emacs (`purcell/setup-emacs`, and
    `jcs090218/setup-emacs-windows` on Windows), installs the Rust toolchain
    `rust-toolchain` (no extra target), and copies the asset to a new
    directory as `<name>-module.<ext>`, with `<name>` taken from the asset's
@@ -190,16 +210,26 @@ Jobs:
    returns `:module` equal to `<name>` and `:version` equal to the version.
    If `test-command` is not empty, the job runs it next, with Bash in
    `working-directory`.
+   With one module the jobs are named `Build <platform>` and `Test <platform>
+   with Emacs <version>`; with several, the package comes before the
+   platform.
 4. **`publish`** (Ubuntu, only with `publish` true, after every `test` job
-   passed). Downloads all assets, writes `SHA256SUMS` over them with
-   `sha256sum`, creates the release for the tag if it does not exist (title
+   passed). Downloads the assets of this call, writes `SHA256SUMS` over them
+   with `sha256sum`. If the release of the tag already exists, it fails
+   before changing anything when the release has a file the call does not
+   have: one listed in its `SHA256SUMS`, or an asset named
+   `<name>-module-<platform>.<ext>` for a platform of the table, listed or
+   not. A `SHA256SUMS` that a failed upload left (asset state other than
+   `uploaded`) is not read. Other assets do not count. Otherwise it creates the release for the tag if it does not exist (title
    `v<version>`, no notes, as a draft, and as a prerelease if the version
    contains `-`), uploads the assets and `SHA256SUMS` with
    `gh release upload --clobber`, and publishes a release it created only
    after the upload. The draft carries a mark in its notes, an HTML comment
    that is removed when it is published, so that rerunning a failed job
    publishes it as well. A release the author created beforehand,
-   with notes or as a draft, is kept and gets the files.
+   with notes or as a draft, is kept and gets the files. Publish jobs of one
+   ref run one at a time, and waiting ones queue (`concurrency` with
+   `queue: max`).
 
 Actions of GitHub (`actions/*`) are pinned to a major version, all others to
 a commit. Only `publish` keeps the caller's token; `prepare`, `build` and
@@ -210,13 +240,16 @@ shell through an environment variable, not through `${{ }}` in the script.
 ### Dry run in emrs
 
 `.github/workflows/release-check.yml` calls the reusable workflow with
-`package: echo-rs`, `cargo-emacs: path:cargo-emacs`, `publish: false` and a
-`test-command` that loads `emrs.el` from `EMRS_EL_DIR` and the module from
-`EMRS_MODULE_DIR`, starts the echo service and checks one `emrs-call-sync`
-round trip.
+`packages: '["echo-rs", "grep-rs"]'`, `cargo-emacs: path:cargo-emacs`,
+`publish: false` and a `test-command` that chooses by `EMRS_MODULE_NAME`,
+loads `emrs.el` from `EMRS_EL_DIR` and the module from `EMRS_MODULE_DIR`, and
+checks one `emrs-call-sync` round trip of the echo service or one
+`emrs-call-stream-sync` search of the grep service.
+A second call in the same run builds and smoke-tests `echo-rs` alone, through
+`package`, on linux-x86_64.
 It runs on pull requests and on pushes to `master` that change
-`cargo-emacs/`, `emrs/`, `examples/echo/`, `elisp/`, the workspace's
-`Cargo.toml` or `Cargo.lock`, or either workflow file, and on
+`cargo-emacs/`, `emrs/`, `examples/echo/`, `examples/grep/`, `elisp/`, the
+workspace's `Cargo.toml` or `Cargo.lock`, or either workflow file, and on
 `workflow_dispatch`. It is a separate workflow, so the regular CI keeps its
 duration.
 
@@ -239,6 +272,11 @@ is uploaded unless all builds and tests passed:
 | Situation | Behaviour |
 |---|---|
 | Tag and crate version differ | `prepare` fails with both values |
+| `package` and `packages` are both set, or `packages` is not a non-empty array of distinct, non-empty strings | `prepare` fails |
+| A package is not in the workspace | `prepare` fails and names it |
+| The packages have differing versions | `prepare` fails and names packages and versions |
+| Two packages have the same module name | `prepare` fails and names them |
+| The release has a module file, or its `SHA256SUMS` lists a file, that the call does not have | `publish` fails before it changes anything; the message points to `packages` and to deleting a draft left by an earlier attempt |
 | A platform in `platforms` is not in the table | `prepare` fails and names it |
 | `platforms` is empty, not an array of strings, or has duplicates | `prepare` fails and shows the value |
 | A build produces no file or more than one | `build` fails; the message points to `package` |
@@ -262,8 +300,11 @@ is uploaded unless all builds and tests passed:
   path; the build is a release build (the file comes from
   `target/release`); `--platform` overrides the name; an unknown `--target`
   without `--platform` fails with exit status 1 before Cargo runs.
-- The dry run in emrs builds and tests `echo` on all four platforms, with
-  the smoke test and the round trip through `EMRS_EL_DIR`. Its passing run
+- `tests/module-release.sh` runs the scripts of `prepare` and `publish`,
+  taken from the YAML, with real `cargo metadata` and `jq` and a fake `gh`.
+  CI runs it on Linux.
+- The dry run in emrs builds and tests `echo` and `grep` on all four
+  platforms, with the smoke test and a call through `EMRS_EL_DIR`. Its passing run
   on the pull request is the test of the workflow.
 - Manual: the `publish` path runs only on a tag. It is checked once by
   calling the workflow from a scratch repository owned by the user, tagged

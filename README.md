@@ -303,14 +303,15 @@ the module file is not on `load-path`. Add the directory that
 cargo test --workspace     # runtime and data mapping, no Emacs needed
 tests/run-ert.sh           # end to end in Emacs, with module assertions
 examples/run-examples.sh   # the example modules
+tests/module-release.sh    # the scripts of the release workflow
 ```
 
 Set `EMACS` to run the Emacs suites with another binary, for example
 `EMACS=/path/to/emacs-30 tests/run-ert.sh`. CI runs all of this on pull
 requests and on pushes to `master`. When the crates, the Elisp, the
-example `echo` or the release workflow change, the workflow "Release check"
-also runs the release workflow on `echo` for all four platforms without
-publishing; its file lists the exact paths. It can also be started by hand.
+examples `echo` and `grep` or the release workflow change, the workflow
+"Release check" also runs the release workflow on both for all four platforms
+without publishing; its file lists the exact paths. It can also be started by hand.
 
 Repository layout: `emrs/` (the crate), `elisp/` (`emrs.el`,
 `emrs-install.el`), `cargo-emacs/`, `.github/workflows/module-release.yml`,

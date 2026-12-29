@@ -232,7 +232,8 @@ be ASCII: `größe` → `:größe`.
   recognised if the key type is compound (a sequence, map, struct or enum with
   data) or has a `Deserialize` or `Eq` of your own: a `HashMap` or `BTreeMap`
   then keeps the last value.
-- A duplicate key in a plist read as a struct is a `decode` error.
+- If a plist has a keyword more than once, the first entry counts, as with
+  `plist-get`. The values of the later ones are not checked.
 - Dotted and circular lists, and nesting deeper than 128 levels, are
   `decode` errors.
 - Self-describing types (`serde_json::Value`, untagged and internally or

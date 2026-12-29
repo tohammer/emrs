@@ -6,7 +6,7 @@ use serde::de::{self, DeserializeOwned, DeserializeSeed, IntoDeserializer, Visit
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::fmt;
-use std::hash::{BuildHasher, RandomState};
+use std::hash::{BuildHasher, Hash, RandomState};
 
 /// Maximum nesting depth of a decoded value.
 const MAX_DEPTH: usize = 128;
@@ -222,7 +222,7 @@ impl<'e> De<'e> {
         match self.kind()? {
             Kind::Nil | Kind::Cons => {
                 ensure_proper_list(self.env, self.value)?;
-                Ok(Plist { env: self.env, depth: self.depth, cur: self.value, names: name_table(fields)?, value: None })
+                Plist::new(self.env, self.depth, self.value, fields)
             }
             _ => Err(self.mismatch("plist")),
         }
@@ -555,6 +555,8 @@ impl<'de> de::SeqAccess<'de> for Seq<'_> {
     }
 }
 
+/// The entries of a plist. As with `plist-get`, the first of several entries
+/// with the same keyword counts: the others are skipped, their values unread.
 struct Plist<'e> {
     env: &'e Env,
     depth: usize,
@@ -562,18 +564,32 @@ struct Plist<'e> {
     names: Vec<(String, &'static str)>,
     /// Value and keyword name of the key returned last.
     value: Option<(Value, String)>,
+    seen: Seen,
+}
+
+impl<'e> Plist<'e> {
+    /// Read the proper list `cur` as a type with the fields `fields`.
+    fn new(env: &'e Env, depth: usize, cur: Value, fields: &'static [&'static str]) -> Result<Self> {
+        Ok(Plist { env, depth, cur, names: name_table(fields)?, value: None, seen: Seen::default() })
+    }
 }
 
 impl<'de> de::MapAccess<'de> for Plist<'_> {
     type Error = DeError;
 
     fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>> {
-        let Some(key) = pop(self.env, &mut self.cur)? else {
-            return Ok(None);
+        let (keyword, value) = loop {
+            let Some(key) = pop(self.env, &mut self.cur)? else {
+                return Ok(None);
+            };
+            let keyword =
+                keyword_name(self.env, key)?.ok_or_else(|| DeError::msg("expected a keyword key in plist"))?;
+            let value =
+                pop(self.env, &mut self.cur)?.ok_or_else(|| DeError::msg(format!("missing value for :{keyword}")))?;
+            if self.seen.insert(&keyword) {
+                break (keyword, value);
+            }
         };
-        let keyword = keyword_name(self.env, key)?.ok_or_else(|| DeError::msg("expected a keyword key in plist"))?;
-        let value =
-            pop(self.env, &mut self.cur)?.ok_or_else(|| DeError::msg(format!("missing value for :{keyword}")))?;
         let name = match self.names.iter().find(|(kebab, _)| *kebab == keyword) {
             Some((_, original)) => original.to_string(),
             None => keyword.clone(),
@@ -713,8 +729,8 @@ fn ok_or_exit<T>(result: Result<T>) -> Result<Option<T>> {
     }
 }
 
-/// The keys an alist has returned, as 128-bit hashes: a copy of every key would
-/// make a large alist noticeably slower to decode. The hash is keyed at random,
+/// The keys an alist or plist has returned, as 128-bit hashes: a copy of every
+/// key would make a large one noticeably slower to decode. The hash is keyed at random,
 /// so no input can be made to collide.
 #[derive(Default)]
 struct Seen {
@@ -723,9 +739,9 @@ struct Seen {
 }
 
 impl Seen {
-    /// Add `id`; false if it was there already.
-    fn insert(&mut self, id: &KeyId) -> bool {
-        let [high, low] = self.hashers.each_ref().map(|hasher| u128::from(hasher.hash_one(id)));
+    /// Add `key`; false if it was there already.
+    fn insert(&mut self, key: &impl Hash) -> bool {
+        let [high, low] = self.hashers.each_ref().map(|hasher| u128::from(hasher.hash_one(key)));
         self.hashes.insert(high << 64 | low)
     }
 }
@@ -844,7 +860,7 @@ impl<'de> de::VariantAccess<'de> for EnumDe<'_> {
             Some(rest) => rest,
             None => self.env.nil()?,
         };
-        visitor.visit_map(Plist { env: self.env, depth: self.depth, cur, names: name_table(fields)?, value: None })
+        visitor.visit_map(Plist::new(self.env, self.depth, cur, fields)?)
     }
 }
 
@@ -1136,8 +1152,54 @@ mod tests {
     }
 
     #[test]
-    fn a_duplicate_plist_key_is_an_error() {
-        assert_eq!(de::<Strict>("(:a 1 :a 2)"), Err("duplicate field `a`".into()));
+    fn the_first_of_duplicate_plist_keys_wins_in_a_map() {
+        // Like `serde_json::Value', this reads a plist through `deserialize_any`.
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(untagged)]
+        enum Any {
+            Int(i64),
+            Map(BTreeMap<String, Any>),
+        }
+        let map = |entries: &[(&str, i64)]| Any::Map(entries.iter().map(|&(k, v)| (k.into(), Any::Int(v))).collect());
+        assert_eq!(de::<Any>("(:k 1 :b 2 :k 3 :b 4 :k 5)"), Ok(map(&[("k", 1), ("b", 2)])));
+        assert_eq!(de::<Any>("(:o (:k 1 :k 2) :o (:k 3))"), Ok(Any::Map([("o".to_string(), map(&[("k", 1)]))].into())));
+    }
+
+    #[test]
+    fn the_first_of_duplicate_plist_keys_wins_in_a_struct() {
+        assert_eq!(de::<Strict>("(:a 1 :a 2)"), Ok(Strict { a: 1 }));
+        assert_eq!(de::<Vec<Strict>>("((:a 1 :a 2))"), Ok(vec![Strict { a: 1 }]));
+        assert_eq!(
+            de::<Match>("(:path \"/a\" :x 1 :line-number 1 :x 2 :path \"/b\")"),
+            Ok(Match { path: "/a".into(), line_number: 1, preview: None })
+        );
+        assert_eq!(
+            de::<Request>("(:log :rev \"a\" :limit 1 :rev \"b\")"),
+            Ok(Request::Log { rev: "a".into(), limit: 1 })
+        );
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(tag = "type")]
+        enum Tagged {
+            A { x: i32 },
+        }
+        assert_eq!(de::<Tagged>("(:type \"A\" :x 1 :type \"B\" :x 2)"), Ok(Tagged::A { x: 1 }));
+    }
+
+    #[test]
+    fn the_value_of_a_skipped_plist_duplicate_is_not_checked_but_the_list_is() {
+        assert_eq!(de::<Strict>("(:a 1 :a \"x\")"), Ok(Strict { a: 1 }));
+        assert_eq!(
+            de::<BTreeMap<String, Strict>>("((\"k\" :a 1 :a (1 . 2)))"),
+            Ok([("k".into(), Strict { a: 1 })].into())
+        );
+        assert_eq!(de::<Strict>("(:a 1 :a)"), Err("missing value for :a".into()));
+        assert_eq!(de::<Strict>("(:a 1 a 2)"), Err("expected a keyword key in plist".into()));
+        assert!(de::<Strict>("(:a 1 :x 2 :x 3)").unwrap_err().contains("unknown field `x`"));
+        // Two keywords are two keys for `plist-get', also if they name one field.
+        assert_eq!(
+            de::<Match>("(:path \"/a\" :line-number 1 :line_number 2)"),
+            Err("duplicate field `line_number`".into())
+        );
     }
 
     #[test]

@@ -1,11 +1,15 @@
-# Reusable workflow: build an emrs module for every platform, test each
-# binary in Emacs and attach the binaries and SHA256SUMS to the release of the
-# tag v<version>. The asset contract is in docs/decisions/0004; the design in
-# docs/specs/2026-10-17-release-pipeline.md.
+# Reusable workflow: build emrs modules for every platform, test each
+# binary in Emacs and attach the binaries and one SHA256SUMS to the release of
+# the tag v<version>. A repository with several modules releases them with one
+# call, through `packages`. The asset contract is in docs/decisions/0004; the
+# design in docs/specs/2026-10-17-release-pipeline.md.
 #
 # The caller grants `contents: write` when `publish` is true. Only the publish
 # job keeps it; the jobs that build and run the module's code get a read-only
 # token, and no checkout keeps credentials.
+#
+# tests/module-release.sh runs the scripts of this file, which it finds by the
+# names of their steps.
 
 name: Module release
 
@@ -14,6 +18,10 @@ on:
     inputs:
       package:
         description: Cargo package of the module (passed as -p); empty for the package in working-directory
+        type: string
+        default: ""
+      packages:
+        description: JSON array of the Cargo packages of several modules, released together with one version; instead of package
         type: string
         default: ""
       working-directory:
@@ -55,6 +63,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       build-matrix: ${{ steps.matrix.outputs.build }}
       test-matrix: ${{ steps.matrix.outputs.test }}
+      artifact-prefix: ${{ steps.matrix.outputs.artifact-prefix }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -67,26 +76,63 @@ jobs:
         working-directory: ${{ inputs.working-directory }}
         env:
           PACKAGE: ${{ inputs.package }}
+          PACKAGES: ${{ inputs.packages }}
           PUBLISH: ${{ inputs.publish }}
         run: |
-          metadata=$(cargo metadata --format-version 1 --no-deps)
-          if [ -n "$PACKAGE" ]; then
-            version=$(jq -r --arg p "$PACKAGE" '[.packages[] | select(.name == $p)][0].version // empty' <<<"$metadata")
-          else
-            version=$(jq -r --arg m "$PWD/Cargo.toml" '[.packages[] | select(.manifest_path == $m)][0].version // empty' <<<"$metadata")
-          fi
-          if [ -z "$version" ]; then
-            echo "::error::no package ${PACKAGE:-in $PWD} found; set the input package"
+          if [ -n "$PACKAGE" ] && [ -n "$PACKAGES" ]; then
+            echo "::error::set the input package or packages, not both"
             exit 1
           fi
+          if [ -n "$PACKAGES" ] && ! jq -es 'length == 1 and (.[0] | type == "array" and length > 0
+                 and all(type == "string" and . != "") and (unique | length) == length)' \
+               <<<"$PACKAGES" >/dev/null 2>&1; then
+            echo "::error::packages must be a non-empty JSON array of distinct package names, not $PACKAGES"
+            exit 1
+          fi
+          metadata=$(cargo metadata --format-version 1 --no-deps)
+          if [ -n "$PACKAGES" ]; then
+            names=$PACKAGES
+          elif [ -n "$PACKAGE" ]; then
+            names=$(jq -cn --arg p "$PACKAGE" '[$p]')
+          else
+            names=$(jq -c --arg m "$PWD/Cargo.toml" '[.packages[] | select(.manifest_path == $m) | .name]' <<<"$metadata")
+            if [ "$names" = "[]" ]; then
+              echo "::error::no package in $PWD found; set the input package or packages"
+              exit 1
+            fi
+          fi
+          unknown=$(jq -r --argjson n "$names" '$n - [.packages[].name] | join(", ")' <<<"$metadata")
+          if [ -n "$unknown" ]; then
+            echo "::error::no package $unknown found; check the input package or packages"
+            exit 1
+          fi
+          # `module` is the name in the asset's file name (ADR 0002), `package`
+          # the argument of -p.
+          modules=$(jq -c --argjson n "$names" --arg given "$PACKAGE$PACKAGES" \
+            '[$n[] as $p | .packages[] | select(.name == $p)
+              | {crate: .name, version, module: (.metadata["emacs-module"]?.name? // .name),
+                 package: (if $given == "" then "" else .name end)}]' <<<"$metadata")
+          if [ "$(jq '[.[].version] | unique | length' <<<"$modules")" -ne 1 ]; then
+            echo "::error::one run releases one version, but the packages differ: $(jq -r 'map("\(.crate) \(.version)") | join(", ")' <<<"$modules")"
+            exit 1
+          fi
+          same=$(jq -r 'group_by(.module) | map(select(length > 1)
+            | "\(map(.crate) | join(" and ")) both build the module \(.[0].module)") | join("; ")' <<<"$modules")
+          if [ -n "$same" ]; then
+            echo "::error::the packages $same, so their files would have the same name"
+            exit 1
+          fi
+          version=$(jq -r '.[0].version' <<<"$modules")
           if [ "$PUBLISH" = true ] && [ "$GITHUB_REF" != "refs/tags/v$version" ]; then
             echo "::error::publishing needs the tag v$version (the crate version), but the ref is $GITHUB_REF"
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "modules=$modules" >> "$GITHUB_OUTPUT"
       - name: Compute the matrices
         id: matrix
         env:
+          MODULES: ${{ steps.version.outputs.modules }}
           PLATFORMS: ${{ inputs.platforms }}
           EMACS_VERSIONS: ${{ inputs.emacs-versions }}
         run: |
@@ -106,15 +152,24 @@ jobs:
             echo "::error::unknown platform(s): $unknown; known: $(jq -r 'keys | join(", ")' <<<"$table")"
             exit 1
           fi
-          build=$(jq -c --argjson t "$table" '{include: [.[] | {platform: .} + $t[.]]}' <<<"$PLATFORMS")
-          test=$(jq -c --argjson t "$table" --argjson e "$EMACS_VERSIONS" \
-            '{include: [.[] as $p | (if $p == "windows-x86_64" then ["30.1"] else $e end)[]
-                        | {platform: $p, emacs: ., "test-runner": $t[$p]["test-runner"]}]}' <<<"$PLATFORMS")
+          # Artifacts belong to the run, which may call this workflow several
+          # times: an id keeps each call to its own.
+          prefix="module-$(od -An -N8 -tx8 /dev/urandom | tr -d ' ')-"
+          # With several modules, job names start with the package.
+          jobs=$(jq -c --argjson t "$table" --argjson p "$PLATFORMS" --arg a "$prefix" \
+            '(length > 1) as $several | [.[] as $m | $p[] | {platform: .,
+               package: $m.package, prefix: (if $several then "\($m.crate) " else "" end),
+               artifact: "\($a)\($m.crate)-\(.)"} + $t[.]]' <<<"$MODULES")
+          build=$(jq -c '{include: .}' <<<"$jobs")
+          test=$(jq -c --argjson e "$EMACS_VERSIONS" \
+            '{include: [.[] | . as $j | (if .platform == "windows-x86_64" then ["30.1"] else $e end)[]
+                        | ($j | {platform, prefix, artifact, "test-runner"}) + {emacs: .}]}' <<<"$jobs")
           echo "build=$build" >> "$GITHUB_OUTPUT"
           echo "test=$test" >> "$GITHUB_OUTPUT"
+          echo "artifact-prefix=$prefix" >> "$GITHUB_OUTPUT"
 
   build:
-    name: Build ${{ matrix.platform }}
+    name: Build ${{ matrix.prefix }}${{ matrix.platform }}
     needs: prepare
     runs-on: ${{ matrix.build-runner }}
     permissions:
@@ -160,7 +215,7 @@ jobs:
       - name: Build the module
         working-directory: ${{ inputs.working-directory }}
         env:
-          PACKAGE: ${{ inputs.package }}
+          PACKAGE: ${{ matrix.package }}
           TARGET: ${{ matrix.target }}
           ZIGBUILD: ${{ matrix.zigbuild }}
         run: |
@@ -196,12 +251,12 @@ jobs:
           fi
       - uses: actions/upload-artifact@v4
         with:
-          name: module-${{ matrix.platform }}
+          name: ${{ matrix.artifact }}
           path: ${{ runner.temp }}/dist/*
           if-no-files-found: error
 
   test:
-    name: Test ${{ matrix.platform }} with Emacs ${{ matrix.emacs }}
+    name: Test ${{ matrix.prefix }}${{ matrix.platform }} with Emacs ${{ matrix.emacs }}
     needs: [prepare, build]
     runs-on: ${{ matrix.test-runner }}
     permissions:
@@ -229,7 +284,7 @@ jobs:
           version: ${{ matrix.emacs }}
       - uses: actions/download-artifact@v4
         with:
-          name: module-${{ matrix.platform }}
+          name: ${{ matrix.artifact }}
           path: ${{ runner.temp }}/asset
       - name: Prepare the test environment
         working-directory: ${{ inputs.working-directory }}
@@ -282,10 +337,15 @@ jobs:
     if: inputs.publish
     needs: [prepare, test]
     runs-on: ubuntu-latest
+    # Publishing calls of one ref take turns, so that each sees the files of
+    # the one before. Without `queue`, a third call would cancel a pending one.
+    concurrency:
+      group: emrs-module-release-${{ github.ref }}
+      queue: max
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: module-*
+          pattern: ${{ needs.prepare.outputs.artifact-prefix }}*
           merge-multiple: true
           path: dist
       - name: Upload to the release
@@ -303,7 +363,26 @@ jobs:
           mark='<!-- emrs module-release: published when the files are uploaded -->'
           # An error of gh ends the job here; it must not count as "no release".
           releases=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName)
-          if ! jq -e --arg t "$TAG" 'any(.[]; .tagName == $t)' <<<"$releases" >/dev/null; then
+          if jq -e --arg t "$TAG" 'any(.[]; .tagName == $t)' <<<"$releases" >/dev/null; then
+            # SHA256SUMS is replaced, so the release must hold no module file of
+            # another call: a published one is immutable and could not be
+            # repaired. A failed upload leaves an asset that is not "uploaded",
+            # and module files without SHA256SUMS. Other files may be attached.
+            assets=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets)
+            listed=""
+            if jq -e 'any(.assets[]; .name == "SHA256SUMS" and .state == "uploaded")' <<<"$assets" >/dev/null; then
+              listed=$(gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --output -)
+              listed=$(sed -E 's/\r$//; s/^[0-9a-fA-F]+ [ *]//' <<<"$listed")
+            fi
+            modules=$(jq -r '.assets[].name
+              | select(test("-module-(linux-x86_64|linux-aarch64|macos-aarch64|windows-x86_64)[.](so|dylib|dll)$"))' <<<"$assets")
+            foreign=$(printf '%s\n' "$listed" "$modules" | sed '/^$/d' | sort -u |
+              { grep -vxF -f <(printf '%s\n' *) || true; })
+            if [ -n "$foreign" ]; then
+              echo "::error::the release $TAG has files this call does not have: ${foreign//$'\n'/, }; release all modules with one call, with the input packages, or, if these files are from an earlier attempt, delete the draft release first"
+              exit 1
+            fi
+          else
             flags=(--draft --verify-tag --title "$TAG" --notes "$mark")
             if [[ "$TAG" == *-* ]]; then
               flags+=(--prerelease)
