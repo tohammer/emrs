@@ -215,9 +215,12 @@ Jobs:
    platform.
 4. **`publish`** (Ubuntu, only with `publish` true, after every `test` job
    passed). Downloads the assets of this call, writes `SHA256SUMS` over them
-   with `sha256sum`. If the release of the tag already has a `SHA256SUMS`
-   that lists a file the call does not have, it fails before changing
-   anything. Otherwise it creates the release for the tag if it does not exist (title
+   with `sha256sum`. If the release of the tag already exists, it fails
+   before changing anything when the release has a file the call does not
+   have: one listed in its `SHA256SUMS`, or an asset named
+   `<name>-module-<platform>.<ext>` for a platform of the table, listed or
+   not. A `SHA256SUMS` that a failed upload left (asset state other than
+   `uploaded`) is not read. Other assets do not count. Otherwise it creates the release for the tag if it does not exist (title
    `v<version>`, no notes, as a draft, and as a prerelease if the version
    contains `-`), uploads the assets and `SHA256SUMS` with
    `gh release upload --clobber`, and publishes a release it created only
@@ -225,7 +228,8 @@ Jobs:
    that is removed when it is published, so that rerunning a failed job
    publishes it as well. A release the author created beforehand,
    with notes or as a draft, is kept and gets the files. Publish jobs of one
-   ref run one at a time (`concurrency`).
+   ref run one at a time, and waiting ones queue (`concurrency` with
+   `queue: max`).
 
 Actions of GitHub (`actions/*`) are pinned to a major version, all others to
 a commit. Only `publish` keeps the caller's token; `prepare`, `build` and
@@ -272,7 +276,7 @@ is uploaded unless all builds and tests passed:
 | A package is not in the workspace | `prepare` fails and names it |
 | The packages have differing versions | `prepare` fails and names packages and versions |
 | Two packages have the same module name | `prepare` fails and names them |
-| The release's `SHA256SUMS` lists a file the call does not have | `publish` fails before it changes anything; the message points to `packages` |
+| The release has a module file, or its `SHA256SUMS` lists a file, that the call does not have | `publish` fails before it changes anything; the message points to `packages` and to deleting a draft left by an earlier attempt |
 | A platform in `platforms` is not in the table | `prepare` fails and names it |
 | `platforms` is empty, not an array of strings, or has duplicates | `prepare` fails and shows the value |
 | A build produces no file or more than one | `build` fails; the message points to `package` |

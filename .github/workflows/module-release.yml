@@ -337,10 +337,11 @@ jobs:
     if: inputs.publish
     needs: [prepare, test]
     runs-on: ubuntu-latest
-    # Publishing calls of one ref take turns, so that each sees the SHA256SUMS
-    # of the one before.
+    # Publishing calls of one ref take turns, so that each sees the files of
+    # the one before. Without `queue`, a third call would cancel a pending one.
     concurrency:
       group: emrs-module-release-${{ github.ref }}
+      queue: max
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -363,17 +364,23 @@ jobs:
           # An error of gh ends the job here; it must not count as "no release".
           releases=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName)
           if jq -e --arg t "$TAG" 'any(.[]; .tagName == $t)' <<<"$releases" >/dev/null; then
-            # SHA256SUMS is replaced, so it must not list files of another call:
-            # a published release is immutable and could not be repaired.
+            # SHA256SUMS is replaced, so the release must hold no module file of
+            # another call: a published one is immutable and could not be
+            # repaired. A failed upload leaves an asset that is not "uploaded",
+            # and module files without SHA256SUMS. Other files may be attached.
             assets=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets)
-            if jq -e 'any(.assets[]; .name == "SHA256SUMS")' <<<"$assets" >/dev/null; then
+            listed=""
+            if jq -e 'any(.assets[]; .name == "SHA256SUMS" and .state == "uploaded")' <<<"$assets" >/dev/null; then
               listed=$(gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --output -)
-              foreign=$(sed -E 's/\r$//; s/^[0-9a-fA-F]+ [ *]//; /^$/d' <<<"$listed" |
-                { grep -vxF -f <(printf '%s\n' *) || true; })
-              if [ -n "$foreign" ]; then
-                echo "::error::the SHA256SUMS of the release $TAG lists files this call does not have: ${foreign//$'\n'/, }; release all modules with one call, with the input packages"
-                exit 1
-              fi
+              listed=$(sed -E 's/\r$//; s/^[0-9a-fA-F]+ [ *]//' <<<"$listed")
+            fi
+            modules=$(jq -r '.assets[].name
+              | select(test("-module-(linux-x86_64|linux-aarch64|macos-aarch64|windows-x86_64)[.](so|dylib|dll)$"))' <<<"$assets")
+            foreign=$(printf '%s\n' "$listed" "$modules" | sed '/^$/d' | sort -u |
+              { grep -vxF -f <(printf '%s\n' *) || true; })
+            if [ -n "$foreign" ]; then
+              echo "::error::the release $TAG has files this call does not have: ${foreign//$'\n'/, }; release all modules with one call, with the input packages, or, if these files are from an earlier attempt, delete the draft release first"
+              exit 1
             fi
           else
             flags=(--draft --verify-tag --title "$TAG" --notes "$mark")

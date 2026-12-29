@@ -91,7 +91,8 @@ A `rust-toolchain.toml` in the module's repository overrides the input
 
 A tag has one release with one `SHA256SUMS`, so release all modules with one
 call of the workflow, naming their packages in `packages` instead of
-`package`:
+`package`. `packages` needs the workflow of emrs 0.4.0 or later (`@v0.4.0`);
+the one pinned in the example above does not have it.
 
 ```yaml
     with:
@@ -104,8 +105,10 @@ call of the workflow, naming their packages in `packages` instead of
 - The module names must differ, since they name the files.
 - Each module is built and tested on every platform; `test-command` runs once
   per file and can tell them apart by `EMRS_MODULE_NAME`.
-- Do not publish from a second call: it fails when the release's
-  `SHA256SUMS` lists files it does not have. Calls that only build and test,
+- Do not publish from a second call: it fails when the release has module
+  files it does not have. If such files are from an earlier attempt, for
+  example before a platform was removed or a module renamed, delete the draft
+  release and rerun. Calls that only build and test,
   for example with another `rust-toolchain`, can run beside each other.
 
 Each package registers its own module, with the same `:url`, and sets

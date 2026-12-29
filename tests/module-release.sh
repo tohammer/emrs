@@ -213,7 +213,8 @@ if grep -q '["\\:<>|*?/]' <<<"$(printf '%s\n' "${all[@]}")"; then fail "forbidde
 # --- publish ---------------------------------------------------------------
 
 mkdir -p "$tmp/bin"
-# A release is the directory $GH_STATE/<tag>: assets/, body and maybe draft.
+# A release is the directory $GH_STATE/<tag>: assets/, body, maybe draft and
+# starter/, which names the assets of a failed upload.
 cat >"$tmp/bin/gh" <<'EOF'
 #!/usr/bin/env bash
 set -eu
@@ -245,15 +246,21 @@ case $command in
     [ -e "$r/draft" ] || { echo "release is immutable" >&2; exit 1; }
     while [ "$1" != -- ]; do shift; done
     shift
-    cp -- "$@" "$r/assets/" ;;
+    cp -- "$@" "$r/assets/"
+    for f in "$@"; do rm -f "$r/starter/$(basename "$f")"; done ;;
   view)
-    assets=$(find "$r/assets" -type f -exec basename {} \; | jq -R '{name: .}' | jq -s .)
+    assets=$(find "$r/assets" -type f -exec basename {} \; | while read -r f; do
+      state=uploaded
+      [ ! -e "$r/starter/$f" ] || state=starter
+      jq -n --arg n "$f" --arg s "$state" '{name: $n, state: $s}'
+    done | jq -s .)
     draft=false
     [ ! -e "$r/draft" ] || draft=true
     jq -n --argjson a "$assets" --argjson d "$draft" --rawfile b "$r/body" '{assets: $a, isDraft: $d, body: $b}' ;;
   download)
     [ -z "${GH_FAIL_DOWNLOAD:-}" ] || { echo "HTTP 502" >&2; exit 1; }
     [[ "$*" == *"--pattern SHA256SUMS"* && "$*" == *"--output -"* ]]
+    [ ! -e "$r/starter/SHA256SUMS" ] || { echo "HTTP 404" >&2; exit 1; }
     cat "$r/assets/SHA256SUMS" ;;
   edit)
     while [ $# -gt 0 ]; do
@@ -283,6 +290,13 @@ existing_release() { # draft|published, body, files...
   shift 2
   for f in "$@"; do echo old >"$r/assets/$f"; done
   if [ $# -gt 0 ]; then (cd "$r/assets" && sha256sum -- "$@" >SHA256SUMS); fi
+}
+
+# Add an asset that no SHA256SUMS lists, in this state.
+add_asset() { # uploaded|starter, file
+  local r=$releases/v1.0.0
+  echo old >"$r/assets/$2"
+  if [ "$1" = starter ]; then mkdir -p "$r/starter" && touch "$r/starter/$2"; fi
 }
 
 # Run the publish script over these files. Sets $status and $log.
@@ -324,6 +338,33 @@ echo old >"$releases/v1.0.0/assets/${files[0]}"
 publish "${files[@]}"
 check_eq "$status" 0 "status ($log)"
 check_eq "$(assets)" "SHA256SUMS ${files[*]} " assets
+
+current="rerun after the upload of SHA256SUMS failed"
+new_releases
+existing_release draft "$mark" "${files[@]}"
+add_asset starter SHA256SUMS
+publish "${files[@]}"
+check_eq "$status" 0 "status ($log)"
+[ ! -e "$releases/v1.0.0/draft" ] || fail "release is still a draft"
+
+current="module files of another call without SHA256SUMS"
+for state in uploaded starter; do
+  new_releases
+  existing_release draft "$mark"
+  add_asset "$state" a-module-linux-x86_64.so
+  publish b-module-linux-x86_64.so
+  [ "$status" -ne 0 ] || fail "$state: publish succeeded"
+  check_contains "$log" a-module-linux-x86_64.so "$state: error"
+  check_contains "$log" "delete the draft release" "$state: error"
+  check_eq "$(writes)" 0 "$state: writing gh calls"
+done
+
+current="files the author attached"
+new_releases
+existing_release draft "by hand"
+for f in manual.pdf emacs-module-docs.tar.gz a-module-macos-x86_64.dylib; do add_asset uploaded "$f"; done
+publish "${files[@]}"
+check_eq "$status" 0 "status ($log)"
 
 current="SHA256SUMS with files of another call"
 for state in draft published; do
