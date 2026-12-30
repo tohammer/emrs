@@ -71,6 +71,9 @@ impl Pool {
     }
 
     fn start_worker(&self, id: usize) -> io::Result<()> {
+        // The worker inherits the mask: the signals of Emacs are not for it.
+        #[cfg(unix)]
+        let _mask = crate::signals::block_signals()?;
         #[cfg(test)]
         if self.refuses_threads() {
             return Err(io::Error::other("no threads left"));
@@ -194,5 +197,58 @@ mod tests {
         pool.submit(move || tx.send(std::thread::current().name().map(String::from)).unwrap()).unwrap();
         let name = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
         assert!(name.starts_with("emrs-git-rs-"), "{name}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workers_block_all_but_the_fault_signals() {
+        use crate::signals::{is_blocked, with_blocked};
+        use std::ffi::c_int;
+
+        fn blocked() -> Vec<c_int> {
+            (1..32).filter(|signal| is_blocked(*signal)).collect()
+        }
+        // The mask of the submitting thread neither shows in the worker nor
+        // changes.
+        with_blocked(&[libc::SIGUSR1, libc::SIGFPE], || {
+            let before = blocked();
+            let pool = Pool::new("t", Duration::from_secs(1));
+            let (tx, rx) = mpsc::channel();
+            pool.submit(move || {
+                tx.send(blocked()).unwrap();
+                std::thread::spawn(move || tx.send(blocked()).unwrap()).join().unwrap();
+            })
+            .unwrap();
+            assert_eq!(blocked(), before);
+            for thread in ["worker", "thread started by the worker"] {
+                let signals = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                for signal in [libc::SIGCHLD, libc::SIGINT, libc::SIGTERM, libc::SIGIO, libc::SIGPIPE, libc::SIGUSR1] {
+                    assert!(signals.contains(&signal), "{thread}: signal {signal} is open");
+                }
+                let faults = [
+                    libc::SIGSEGV,
+                    libc::SIGBUS,
+                    libc::SIGILL,
+                    libc::SIGFPE,
+                    libc::SIGABRT,
+                    libc::SIGTRAP,
+                    libc::SIGSYS,
+                    #[cfg(target_vendor = "apple")]
+                    libc::SIGEMT,
+                ];
+                for signal in faults {
+                    assert!(!signals.contains(&signal), "{thread}: signal {signal} is blocked");
+                }
+            }
+
+            pool.refuse_threads(true);
+            assert!(pool.submit(|| ()).is_err());
+            assert_eq!(blocked(), before, "after a refused start");
+
+            // `std` panics on a thread name with a null byte.
+            let pool = Pool::new("t\0", Duration::from_secs(1));
+            assert!(std::panic::catch_unwind(|| pool.submit(|| ())).is_err());
+            assert_eq!(blocked(), before, "after a start that panics");
+        });
     }
 }

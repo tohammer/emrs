@@ -12,6 +12,7 @@ mod module;
 mod names;
 mod payload;
 mod runtime;
+mod signals;
 pub mod testing;
 
 pub use error::{Error, ErrorKind};
@@ -19,6 +20,7 @@ pub use runtime::cancel::CancelToken;
 pub use runtime::core::{Level, StreamEnd};
 pub use runtime::instance::{Address, Context, Service, State};
 pub use runtime::reply::{Reply, StreamClosed, StreamSender, TrySendError};
+pub use signals::spawn_process;
 
 #[doc(hidden)]
 pub mod __private {
