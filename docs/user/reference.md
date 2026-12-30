@@ -166,6 +166,46 @@ of an error cannot be converted, `:data` is `nil`.
 A task of `ctx.spawn` or a request of `ctx.address()` for which the system has
 no thread left is dropped and logged.
 
+### Starting processes
+
+Start child processes with `emrs::spawn_process`, not with `Command::spawn`,
+`output` or `status`.
+
+The threads that run service code and `ctx.spawn` tasks block every signal
+except those of a fault such as `SIGSEGV`, so that the signals of Emacs do not
+land on them. Threads that a module starts from them inherit this mask, and so
+do child processes: a child started with `Command` alone ignores `SIGTERM`, and
+`dash -c 'sleep 0.2 & wait'` hangs. A child of `spawn_process` starts with no
+signal blocked. On Windows it is the same as `Command::spawn`.
+
+In place of `output` or `status`, set the pipes you need, then call
+`wait_with_output` or `wait` on the child:
+
+```rust
+use std::io;
+use std::process::{Command, Output, Stdio};
+
+fn git_status(dir: &str) -> io::Result<Output> {
+    let mut command = Command::new("git");
+    command
+        .args(["status", "--porcelain"])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    emrs::spawn_process(&mut command)?.wait_with_output()
+}
+```
+
+On macOS a write to a closed pipe or socket, such as the stdin of a child that
+has exited, still raises `SIGPIPE` in the process and ends batch Emacs. Before
+writing, set `F_SETNOSIGPIPE` on the pipe with `fcntl`, or `SO_NOSIGPIPE` on
+the socket.
+
+A module that was built with emrs 0.4.0 or earlier must switch every
+`Command::spawn`, `output` and `status` call that runs on these threads when it
+upgrades.
+
 ## Data mapping
 
 Requests, `ARGS`, replies, stream items and events are converted with

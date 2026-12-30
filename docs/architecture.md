@@ -30,7 +30,8 @@ Emacs.
 | `emrs/src/ffi/fake.rs` | Fake Emacs environment so the conversion code and `drain` can be unit-tested under `cargo test`. It copies the limits of Emacs that matter, such as an `intern` that takes ASCII only | `ffi` |
 | `emrs/src/convert/` (`ser.rs`, `de.rs`) | `serde` serializer and deserializer that work directly on Lisp values (keyword-headed lists, plists) | `ffi`, `names` |
 | `emrs/src/names.rs` | Converts Rust identifiers to Lisp keyword names | — |
-| `emrs/src/runtime/` | Elastic thread pool (`pool.rs`), cancellation tokens (`cancel.rs`), outbound FIFO and instance table (`core.rs`), instance lifecycle (`instance.rs`), replies and bounded streams (`reply.rs`) | `payload`, `error` |
+| `emrs/src/runtime/` | Elastic thread pool (`pool.rs`), cancellation tokens (`cancel.rs`), outbound FIFO and instance table (`core.rs`), instance lifecycle (`instance.rs`), replies and bounded streams (`reply.rs`) | `payload`, `error`, `signals` |
+| `emrs/src/signals.rs` | Signal mask of the workers, and `spawn_process`, which starts child processes with no signal blocked | `libc` |
 | `emrs/src/crt.rs` | Writes and closes the wake-up descriptor in the C runtime that owns it; on Windows reads it from the import table of `emacs.exe` (ADR 0001). On Unix sets close-on-exec and keeps a write to a closed pipe from raising `SIGPIPE` | `libc`, Windows `kernel32` |
 | `emrs/src/module.rs` | The eight protocol functions and the `module!` macro; wraps every body in `catch_unwind` | `ffi`, `convert`, `runtime` |
 | `emrs/src/testing.rs` | Host for testing services without Emacs | `runtime` |
@@ -150,3 +151,8 @@ Emacs.
   are dropped. Neither may happen under a runtime lock or without
   `catch_unwind`, and values are dropped one at a time: two panicking `Drop`
   impls in one `Vec` abort the process.
+- Emacs's signal handlers expect to run on its own thread. A `SIGCHLD` on a
+  pool worker inside `pthread_join` got Emacs killed on macOS: the handler
+  calls `pthread_kill`, which takes the lock the worker already holds. Workers
+  therefore block all but the fault signals. Child processes inherit that mask,
+  so they are started with `emrs::spawn_process` (spec section 4.8).
