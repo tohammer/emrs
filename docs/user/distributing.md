@@ -48,10 +48,10 @@ branch build locally instead of getting the previous release. Do not use
      contents: write
    jobs:
      release:
-       uses: tohammer/emrs/.github/workflows/module-release.yml@v0.3.1
+       uses: tohammer/emrs/.github/workflows/module-release.yml@v0.4.0
        with:
          package: echo-rs
-         cargo-emacs: v0.3.1
+         cargo-emacs: v0.4.0
          publish: ${{ startsWith(github.ref, 'refs/tags/v') }}
    ```
 

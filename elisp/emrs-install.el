@@ -2,7 +2,7 @@
 
 ;; Copyright (C) 2026  The emrs authors
 
-;; Version: 0.4.0-snapshot
+;; Version: 0.4.0
 ;; Package-Requires: ((emacs "30.1"))
 ;; Keywords: extensions
 ;; SPDX-License-Identifier: GPL-3.0-or-later
