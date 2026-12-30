@@ -206,3 +206,24 @@ version as sketched.
   the same test for it.
 - **`Address<S>` shareable across threads** (`Sync`, or a documented clone
   per thread); quarry wraps it in a `Mutex`.
+
+## macOS: a write to a closed pipe ends batch Emacs
+
+On macOS `SIGPIPE` goes to the process, not to the writing thread, so the mask
+of the workers does not help: a worker that writes to the stdin of a child
+that has exited ends batch Emacs (spec section 4.8). The workaround is in
+`docs/user/reference.md`. Idea: `spawn_process` sets `F_SETNOSIGPIPE` on a
+piped stdin itself; a trial outside Emacs turned the signal into `EPIPE`.
+Origin: review of the worker signal mask, 2026-12-30; deferred because it
+predates that fix and adds behaviour. Revisit when a module writes to the
+stdin of a child, or on a report.
+
+## Unreliable `SIGPIPE` test on macOS
+
+`module::wake_tests::a_wake_up_on_a_closed_pipe_raises_no_sigpipe` fails in
+most runs on macOS and sometimes ends the test binary with `SIGBUS`. Likely
+cause, not proven: its control write raises a `SIGPIPE` that another thread
+handles, after the test has read the counter or while it restores the
+disposition. CI runs `cargo test` only on Linux and does not show it. Origin:
+baseline checks for the worker signal mask, 2026-12-30; deferred because it
+predates that fix. Revisit before `cargo test` runs on macOS in CI.
